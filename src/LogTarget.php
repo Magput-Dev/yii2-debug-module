@@ -21,12 +21,20 @@ class LogTarget extends Target
     private const MEMORY_GUARD_RATIO = 0.70;
     private const MEMORY_ENCODE_RESERVE_BYTES = 16777216; // 16MB
 
+    private const AUTH_ERROR_STATUS_CODES = [401, 403];
+
     /** @var DebugModule */
     public DebugModule $module;
     /** @var string */
     public string $tag;
     /** @var \Closure|null */
     public $userIdCallback;
+
+    /**
+     * ErrorHandler делает flush(true) до exit(), а shutdown-функция логгера
+     * вызывает flush(true) ещё раз. Для 401/403 вторая выгрузка пишет дубль в Mongo.
+     */
+    private bool $authErrorExported = false;
 
     /**
      * @param DebugModule $module
@@ -207,9 +215,33 @@ class LogTarget extends Target
     public function collect($messages, $final)
     {
         $this->messages = array_merge($this->messages, $messages);
-        if ($final) {
-            $this->export();
+        if (!$final || $this->authErrorExported) {
+            return;
         }
+
+        $this->export();
+
+        if ($this->isAuthorizationError()) {
+            $this->authErrorExported = true;
+            $this->messages = [];
+        }
+    }
+
+    /**
+     * 401/403 уже выставлены в response к моменту первого финального flush.
+     */
+    private function isAuthorizationError(): bool
+    {
+        if (Yii::$app === null) {
+            return false;
+        }
+
+        $response = Yii::$app->getResponse();
+        if (!$response instanceof \yii\web\Response) {
+            return false;
+        }
+
+        return in_array((int)$response->statusCode, self::AUTH_ERROR_STATUS_CODES, true);
     }
 
     /**
