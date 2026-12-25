@@ -5,15 +5,18 @@ declare(strict_types=1);
 namespace Magput\Debug\data;
 
 use Magput\Debug\DebugModule;
+use Magput\Debug\Logging\Contracts\FindIndexPageInterface;
+use Magput\Debug\Logging\Model\RequestLog;
+use Magput\Debug\Logging\Storage\MongoLogStorage;
+use Magput\Debug\Logging\Storage\PayloadTruncator;
+use Magput\Debug\Logging\Storage\YiiMongoCollectionAdapter;
 use Exception;
-use MongoDB\BSON\ObjectId;
-use MongoDB\BSON\UTCDateTime;
 use yii\base\Component;
 use yii\di\Instance;
 use yii\mongodb\Collection;
 use yii\mongodb\Connection as MongoConnection;
 
-class MongoDataStorage extends Component implements DataStorage
+class MongoDataStorage extends Component implements DataStorage, FindIndexPageInterface
 {
     /** @var string Mongo connection component id */
     public string $mongoComponent = 'mongodbForLogs';
@@ -30,6 +33,23 @@ class MongoDataStorage extends Component implements DataStorage
      */
     public int $historySize = 50;
 
+    public int $maxDocumentBytes = PayloadTruncator::DEFAULT_MAX_DOCUMENT_BYTES;
+
+    public int $maxStringBytes = PayloadTruncator::DEFAULT_MAX_STRING_BYTES;
+
+    /** @var array{serverSelectionTimeoutMS?: int, connectTimeoutMS?: int, socketTimeoutMS?: int, maxPoolSize?: int, w?: mixed} */
+    public array $mongoTimeouts = [
+        'serverSelectionTimeoutMS' => 300,
+        'connectTimeoutMS' => 300,
+        'socketTimeoutMS' => 500,
+    ];
+
+    /** @var array{enabled?: bool, extraKeys?: list<string>} */
+    public array $redaction = [
+        'enabled' => true,
+        'extraKeys' => [],
+    ];
+
     /** @var DebugModule */
     private DebugModule $module;
 
@@ -42,7 +62,7 @@ class MongoDataStorage extends Component implements DataStorage
     /** @var Collection */
     private Collection $indexCollection;
 
-    private const RESERVED_INDEX_KEYS = ['processingTime', 'ip', 'peakMemory', 'method', 'statusCode', 'tag', 'time', 'userId'];
+    private ?MongoLogStorage $logStorage = null;
 
     public function init(): void
     {
@@ -50,8 +70,17 @@ class MongoDataStorage extends Component implements DataStorage
 
         try {
             $this->mongo = Instance::ensure($this->mongoComponent, MongoConnection::class);
+            $this->applyTimeouts();
             $this->dataCollection = $this->mongo->getCollection($this->dataCollectionName);
             $this->indexCollection = $this->mongo->getCollection($this->indexCollectionName);
+            $extraKeys = $this->redaction['extraKeys'] ?? [];
+            \Magput\Debug\Logging\Redactor\SecretRedactor::setExtraKeys(is_array($extraKeys) ? $extraKeys : []);
+            $this->logStorage = new MongoLogStorage(
+                new YiiMongoCollectionAdapter($this->dataCollection),
+                new YiiMongoCollectionAdapter($this->indexCollection),
+                new PayloadTruncator($this->maxDocumentBytes, $this->maxStringBytes),
+                (bool)($this->redaction['enabled'] ?? true),
+            );
         } catch (Exception $e) {
             return;
         }
@@ -70,59 +99,35 @@ class MongoDataStorage extends Component implements DataStorage
      */
     public function getData($tag): array
     {
-        if (!isset($this->dataCollection) || empty($tag)) {
+        if ($this->logStorage === null || empty($tag)) {
             return [];
         }
 
-        $doc = $this->dataCollection->findOne(
-            ['tag' => (string)$tag],
-            ['logData' => 1],
-        );
-
-        if (!$doc || !isset($doc['logData']) || !is_array($doc['logData'])) {
-            return [];
-        }
-
-        return $doc['logData'];
+        return $this->logStorage->getData((string)$tag);
     }
 
     /**
      * @param string $tag
      * @param array $data
-     *
-     * @throws \yii\mongodb\Exception
      */
     public function setData($tag, $data): void
     {
-        if (!isset($this->dataCollection) || !isset($this->indexCollection) || !is_array($data)) {
+        if ($this->logStorage === null || !is_array($data)) {
             return;
         }
 
         $time = (int)($data['summary']['time'] ?? time());
-
-        $log = [
-            'tag' => $tag,
-            'logData' => $data,
-            'date' => new UTCDateTime($time * 1000),
-            'time' => $time,
-        ];
-
-        /**
-         * $tag генерируется как uuid на каждый запрос, поэтому логичнее делать insert,
-         * а не update(..., upsert=true): upsert требует проверки наличия документа по `tag`.
-         */
-        try {
-            $this->dataCollection->insert($log);
-        } catch (Exception $e) {
-            /** На случай коллизии/уникального индекса (редко) откатываемся на upsert */
-            $this->dataCollection->update(
-                ['tag' => $tag],
-                ['$set' => $log],
-                ['upsert' => true],
-            );
+        $prepared = $this->logStorage->writeDataDocument((string)$tag, $data, $time);
+        $summary = $data['summary'] ?? [];
+        if (!is_array($summary)) {
+            $summary = [];
+        }
+        if ($prepared['truncated']) {
+            $summary['debugPartial'] = 1;
+            $summary['debugPartialReason'] = $prepared['reason'] ?? 'truncated';
         }
 
-        $this->updateIndex($tag, $data['summary'] ?? []);
+        $this->logStorage->writeIndexFromSummary((string)$tag, $summary);
     }
 
     /**
@@ -130,16 +135,14 @@ class MongoDataStorage extends Component implements DataStorage
      *
      * @param string $tag
      * @param array $summary
-     *
-     * @throws \yii\mongodb\Exception
      */
     public function setIndexData(string $tag, array $summary): void
     {
-        if (!isset($this->indexCollection)) {
+        if ($this->logStorage === null) {
             return;
         }
 
-        $this->updateIndex($tag, $summary);
+        $this->logStorage->writeIndexFromSummary($tag, $summary);
     }
 
     public function getDataManifest($forceReload = false): array
@@ -147,185 +150,43 @@ class MongoDataStorage extends Component implements DataStorage
         return [];
     }
 
-    /**
-     * @param string $tag
-     * @param array $summary
-     *
-     * @throws \yii\mongodb\Exception
-     */
-    private function updateIndex(string $tag, array $summary): void
-    {
-        if (!isset($this->indexCollection)) {
-            return;
-        }
-
-        $time = (int)($summary['time'] ?? time());
-
-        $newData = [
-            'date' => new UTCDateTime($time * 1000),
-            'ip' => $summary['ip'] ?? null,
-            'method' => $summary['method'] ?? null,
-            'peakMemory' => $summary['peakMemory'] ?? null,
-            'processingTime' => $summary['processingTime'] ?? null,
-            'requestUrl' => $summary['url'] ?? null,
-            'statusCode' => $summary['statusCode'] ?? null,
-            'summary' => array_diff_key(
-                $summary,
-                array_flip(self::RESERVED_INDEX_KEYS),
-            ),
-            'tag' => $tag,
-            'time' => $time,
-            'userId' => $summary['userId'] ?? null,
-        ];
-
-        /**
-         * $tag генерируется как uuid на каждый запрос, поэтому логичнее делать insert,
-         * а не update(..., upsert=true): upsert требует проверки наличия документа по `tag`.
-         */
-        try {
-            $this->indexCollection->insert($newData);
-        } catch (Exception $e) {
-            /** На случай коллизии/уникального индекса откатываемся на upsert */
-            $this->indexCollection->update(
-                ['tag' => $tag],
-                ['$set' => $newData],
-                ['upsert' => true],
-            );
-        }
-    }
-
     public function findIndexPage(array $filters, int $limit = 50, ?array $cursor = null): array
     {
-        if (!isset($this->indexCollection)) {
+        if ($this->logStorage === null) {
             return ['items' => [], 'nextCursor' => null];
         }
 
-        $baseQuery = $this->buildIndexQuery($filters);
-
-        $cursorQuery = null;
-        if ($cursor && isset($cursor['id']) && $cursor['id'] !== '') {
-            try {
-                $cursorQuery = ['_id' => ['$lt' => new ObjectId((string)$cursor['id'])]];
-            } catch (Exception $e) {
-                $cursorQuery = null;
-            }
-        }
-
-        if (!empty($baseQuery) && $cursorQuery !== null) {
-            $condition = ['$and' => [$baseQuery, $cursorQuery]];
-        } elseif (!empty($baseQuery)) {
-            $condition = $baseQuery;
-        } elseif ($cursorQuery !== null) {
-            $condition = $cursorQuery;
-        } else {
-            $condition = [];
-        }
-
-        $cursorDb = $this->indexCollection->find(
-            condition: $condition,
-            fields: [
-                'tag' => 1,
-                'time' => 1,
-                'ip' => 1,
-                'method' => 1,
-                'statusCode' => 1,
-                'requestUrl' => 1,
-                'processingTime' => 1,
-                'peakMemory' => 1,
-                'summary' => 1,
-                'userId' => 1,
-            ],
-            options: [
-                'sort' => ['_id' => -1],
-                'limit' => $limit,
-            ],
-        );
-
-        $items = [];
-        $last = null;
-        foreach ($cursorDb as $doc) {
-            $tag = (string)($doc['tag'] ?? '');
-            if ($tag === '') {
-                continue;
-            }
-            $items[] = $doc;
-            $lastId = isset($doc['_id']) ? (string)$doc['_id'] : '';
-            if ($lastId !== '') {
-                $last = ['id' => $lastId];
-            }
-        }
-
-        return [
-            'items' => $items,
-            'nextCursor' => $last ?: null,
-        ];
+        return $this->logStorage->findIndexPage($filters, $limit, $cursor);
     }
 
-    private function buildIndexQuery(array $filters): array
+    public function getLatestTag(): ?string
     {
-        $clauses = [];
+        return $this->logStorage?->getLatestTag();
+    }
 
-        if (isset($filters['tag']) && trim((string)$filters['tag']) !== '') {
-            $clauses[] = ['tag' => trim((string)$filters['tag'])];
-        }
+    public function getRequest(string $tag): ?RequestLog
+    {
+        return $this->logStorage?->getRequest($tag);
+    }
 
-        if (!empty($filters['ip'])) {
-            $clauses[] = ['ip' => (string)$filters['ip']];
-        }
+    public function deleteRequest(string $tag): void
+    {
+        $this->logStorage?->deleteRequest($tag);
+    }
 
-        if (isset($filters['method']) && trim((string)$filters['method']) !== '') {
-            $clauses[] = ['method' => mb_strtoupper(trim((string)$filters['method']))];
-        }
-
-        if (isset($filters['statusCode']) && $filters['statusCode'] !== '') {
-            $clauses[] = ['statusCode' => (int)$filters['statusCode']];
-        }
-
-        if (!empty($filters['postData'])) {
-            $clauses[] = [
-                'summary.postData' => [
-                    '$regex' => (string)$filters['postData'],
-                    '$options' => 'i',
-                ],
-            ];
+    private function applyTimeouts(): void
+    {
+        if (!isset($this->mongo)) {
+            return;
         }
 
-        if (!empty($filters['url'])) {
-            $clauses[] = [
-                'requestUrl' => [
-                    '$regex' => preg_quote((string)$filters['url'], '/'),
-                    '$options' => 'i',
-                ],
-            ];
+        $options = is_array($this->mongo->options ?? null) ? $this->mongo->options : [];
+        foreach ($this->mongoTimeouts as $key => $value) {
+            if ($value === null || $value === '') {
+                continue;
+            }
+            $options[$key] = $value;
         }
-
-        if (!empty($filters['userId'])) {
-            $clauses[] = [
-                'userId' => [
-                    '$regex' => $filters['userId'],
-                    '$options' => 'i',
-                ],
-            ];
-        }
-
-        $range = [];
-        if (!empty($filters['timeFrom'])) {
-            $range['$gte'] = (int)$filters['timeFrom'];
-        }
-        if (!empty($filters['timeTo'])) {
-            $range['$lte'] = (int)$filters['timeTo'];
-        }
-        if (!empty($range)) {
-            $clauses[] = ['time' => $range];
-        }
-
-        if (count($clauses) === 0) {
-            return [];
-        }
-        if (count($clauses) === 1) {
-            return $clauses[0];
-        }
-
-        return ['$and' => $clauses];
+        $this->mongo->options = $options;
     }
 }

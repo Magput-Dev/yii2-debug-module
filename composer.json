@@ -1,20 +1,49 @@
 {
     "name": "magput-dev/yii2-debug-module",
-    "description": "Custom Yii2 Debug Module with MongoDB support",
+    "description": "Custom Yii2 Debug Module with MongoDB support and framework-agnostic request/application log storage",
     "type": "yii2-extension",
     "keywords": ["yii2", "debug", "mongodb"],
     "license": "proprietary",
+    "version": "2.2.0",
     "require": {
         "php": ">=8.1",
         "yiisoft/yii2": "~2.0.13",
         "yiisoft/yii2-debug": "~2.1.0",
         "yiisoft/yii2-mongodb": "^3.0",
         "ramsey/uuid": "^4.0",
-        "symfony/serializer-pack": "1.3.0"
+        "symfony/serializer-pack": "1.3.0",
+        "psr/log": "^1.1|^2.0|^3.0",
+        "psr/http-message": "^1.1|^2.0",
+        "psr/http-server-middleware": "^1.0",
+        "monolog/monolog": "^3.0",
+        "mongodb/mongodb": "^1.16|^2.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^10.5",
+        "slim/psr7": "^1.7"
     },
     "autoload": {
         "psr-4": {
             "Magput\\Debug\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Magput\\Debug\\Tests\\": "tests/"
+        }
+    },
+    "suggest": {
+        "magput/logotel": "Optional correlation adapter for request_id/trace_id"
+    },
+    "repositories": [
+        {
+            "type": "composer",
+            "url": "https://asset-packagist.org"
+        }
+    ],
+    "config": {
+        "allow-plugins": {
+            "yiisoft/yii2-composer": true
         }
     }
 }

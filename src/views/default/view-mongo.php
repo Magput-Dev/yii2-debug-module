@@ -44,8 +44,8 @@ $this->title = 'Yii Debugger';
             </div>
             <div class="col-md-10">
                 <?php
-                $statusCode = $summary['statusCode'];
-                $method = $summary['method'];
+                $statusCode = $summary['statusCode'] ?? null;
+                $method = $summary['method'] ?? '';
                 if ($statusCode === null) {
                     $statusCode = 200;
                 }
@@ -59,12 +59,17 @@ $this->title = 'Yii Debugger';
                 ?>
                 <div class="callout <?= $calloutClass ?>">
                     <?php
-                    echo "\n" . $summary['tag'] . ': ' . Html::encode($summary['method']) . ' ' . Html::a(Html::encode($summary['url']),
-                            $summary['url']);
-                    echo ' at ' . date('Y-m-d h:i:s a', (int) $summary['time']) . ' by ' . $summary['ip'];
+                    echo "\n" . ($summary['tag'] ?? $tag) . ': ' . Html::encode($summary['method'] ?? '') . ' ' . Html::a(Html::encode($summary['url'] ?? ''),
+                            $summary['url'] ?? '#');
+                    echo ' at ' . date('Y-m-d h:i:s a', (int) ($summary['time'] ?? time())) . ' by ' . ($summary['ip'] ?? '');
                     ?>
                 </div>
-                <?= $activePanel->getDetail(); ?>
+                <?php if (!empty($summary['debugPartial'])): ?>
+                    <div class="callout callout-warning">
+                        Debug payload is partial<?= !empty($summary['debugPartialReason']) ? ': ' . Html::encode((string)$summary['debugPartialReason']) : '' ?>.
+                    </div>
+                <?php endif; ?>
+                <?= $activePanel ? $activePanel->getDetail() : '' ?>
             </div>
         </div>
     </div>

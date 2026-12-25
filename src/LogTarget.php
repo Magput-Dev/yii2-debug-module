@@ -4,6 +4,7 @@ namespace Magput\Debug;
 
 use Magput\Debug\data\MongoDataStorage;
 use Magput\Debug\helpers\JsonHelper;
+use Magput\Debug\Logging\Redactor\SecretRedactor;
 use Exception;
 use Ramsey\Uuid\Uuid;
 use Yii;
@@ -179,7 +180,7 @@ class LogTarget extends Target
     public function loadTagToPanels($tag)
     {
         $data = $this->module->getDataStorage()->getData($tag);
-        $exceptions = $data['exceptions'];
+        $exceptions = $data['exceptions'] ?? [];
         foreach ($this->module->panels as $id => $panel) {
             if (isset($data[$id])) {
                 $panel->tag = $tag;
@@ -240,20 +241,7 @@ class LogTarget extends Target
         }
 
         if (is_array($postData)) {
-            $sensitiveKeys = [
-                'token',
-                'secret',
-                'login',
-                'pass',
-                'password',
-                'sms_code',
-            ];
-
-            foreach ($sensitiveKeys as $key) {
-                if (isset($postData[$key])) {
-                    $postData[$key] = '***';
-                }
-            }
+            $postData = SecretRedactor::redactValue($postData);
         }
 
         $ip = null;
@@ -285,13 +273,44 @@ class LogTarget extends Target
             'time' => $_SERVER['REQUEST_TIME_FLOAT'],
             'statusCode' => $response instanceof yii\console\Response ? $response->exitStatus : $response->statusCode,
             'sqlCount' => $this->getSqlTotalCount(),
-            'getParams' => $request instanceof yii\console\Request ? $request->getParams() : $request->getQueryParams(),
+            'getParams' => SecretRedactor::redactValue(
+                $request instanceof yii\console\Request ? $request->getParams() : $request->getQueryParams()
+            ),
             'postData' => JsonHelper::encode($postData, JSON_UNESCAPED_UNICODE),
             'responseData' => $response instanceof yii\console\Response
                 ? $response->exitStatus
-                : (!empty($response->stream) ? 'filestream' : $response->content),
+                : (!empty($response->stream) ? 'filestream' : SecretRedactor::redactValue($response->content)),
             'userId' => $userId,
         ];
+
+        $requestId = null;
+        if ($request instanceof yii\web\Request) {
+            $incoming = trim((string)$request->headers->get('X-Request-Id', ''));
+            $requestId = $incoming !== '' ? $incoming : $this->tag;
+        } else {
+            $requestId = $this->tag;
+        }
+        $summary['requestId'] = $requestId;
+        $summary['url'] = is_string($summary['url']) ? SecretRedactor::redact($summary['url']) : $summary['url'];
+
+        if (class_exists(\Magput\Logotel\Yii2\LogotelContext::class)) {
+            $traceId = \Magput\Logotel\Yii2\LogotelContext::traceId();
+            $spanId = \Magput\Logotel\Yii2\LogotelContext::spanId();
+            $logotelRequestId = \Magput\Logotel\Yii2\LogotelContext::requestId();
+            if (is_string($logotelRequestId) && $logotelRequestId !== '') {
+                $summary['requestId'] = $logotelRequestId;
+            }
+            if (is_string($traceId) && $traceId !== '') {
+                $summary['traceId'] = $traceId;
+            }
+            if (is_string($spanId) && $spanId !== '') {
+                $summary['spanId'] = $spanId;
+            }
+            $serviceName = \Magput\Logotel\Yii2\LogotelContext::get()->serviceName;
+            if (is_string($serviceName) && $serviceName !== '') {
+                $summary['serviceName'] = $serviceName;
+            }
+        }
 
         return $summary;
     }
