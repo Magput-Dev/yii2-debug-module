@@ -172,12 +172,18 @@ class DefaultController extends Controller
             if ($tag === null) {
                 $tag = $dataStorage->getLatestTag();
             }
+            if ($tag === null || $tag === '') {
+                throw new NotFoundHttpException('Unable to find latest debug data.');
+            }
 
             $this->loadDataDirect($tag);
 
-            $activePanel = $this->module->panels[$panel] ?? $this->module->panels[$this->module->defaultPanel];
+            $activePanel = $this->module->panels[$panel] ?? $this->module->panels[$this->module->defaultPanel] ?? reset($this->module->panels);
+            if ($activePanel === false) {
+                $activePanel = null;
+            }
 
-            if ($activePanel->hasError()) {
+            if ($activePanel !== null && $activePanel->hasError()) {
                 Yii::$app->errorHandler->handleException($activePanel->getError());
             }
 
@@ -290,21 +296,41 @@ class DefaultController extends Controller
     {
         for ($retry = 0; $retry <= $maxRetry; ++$retry) {
             $data = $this->module->getDataStorage()->getData($tag);
+            $request = method_exists($this->module->getDataStorage(), 'getRequest')
+                ? $this->module->getDataStorage()->getRequest($tag)
+                : null;
 
-            if (!empty($data) && isset($data['summary'])) {
+            if ((!empty($data) && isset($data['summary'])) || $request !== null) {
                 $exceptions = $data['exceptions'] ?? [];
 
                 foreach ($this->module->panels as $id => $panel) {
                     if (isset($data[$id])) {
                         $panel->tag = $tag;
-                        $panel->load(json_decode($data[$id], true));
+                        $decoded = is_string($data[$id]) ? json_decode($data[$id], true) : $data[$id];
+                        if (is_array($decoded)) {
+                            $panel->load($decoded);
+                        }
                     }
                     if (isset($exceptions[$id])) {
                         $panel->setError($exceptions[$id]);
                     }
                 }
 
-                $this->summary = $data['summary'];
+                $this->summary = is_array($data['summary'] ?? null)
+                    ? $data['summary']
+                    : ($request?->summary ?? []);
+                if ($request !== null) {
+                    $this->summary['tag'] = $this->summary['tag'] ?? $request->tag;
+                    $this->summary['method'] = $this->summary['method'] ?? $request->method;
+                    $this->summary['url'] = $this->summary['url'] ?? $request->requestUrl;
+                    $this->summary['statusCode'] = $this->summary['statusCode'] ?? $request->statusCode;
+                    $this->summary['ip'] = $this->summary['ip'] ?? $request->ip;
+                    $this->summary['time'] = $this->summary['time'] ?? $request->time;
+                    if (!empty($request->summary['debugPartial'])) {
+                        $this->summary['debugPartial'] = $request->summary['debugPartial'];
+                        $this->summary['debugPartialReason'] = $request->summary['debugPartialReason'] ?? null;
+                    }
+                }
                 return;
             }
 
