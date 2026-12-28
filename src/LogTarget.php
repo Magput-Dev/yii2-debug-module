@@ -1,12 +1,15 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Magput\Debug;
 
 use Magput\Debug\data\MongoDataStorage;
 use Magput\Debug\helpers\JsonHelper;
+use Magput\Debug\Logging\Context\LogotelCorrelationAdapter;
 use Magput\Debug\Logging\Redactor\SecretRedactor;
+use Magput\Debug\Logging\Support\QueryId;
 use Exception;
-use Ramsey\Uuid\Uuid;
 use Yii;
 use yii\debug\FlattenException;
 use yii\log\Target;
@@ -24,8 +27,8 @@ class LogTarget extends Target
 
     /** @var DebugModule */
     public DebugModule $module;
-    /** @var string */
-    public string $tag;
+    /** @var string hex _id записи debug_index (query_id в debug_data) */
+    public string $queryId;
     /** @var \Closure|null */
     public $userIdCallback;
 
@@ -37,8 +40,33 @@ class LogTarget extends Target
     {
         parent::__construct($config);
         $this->module = $module;
-        $tagPrefix = $this->module->tagPrefix ?: (Yii::$app->params['DEBUG_TAG_PREFIX'] ?? '');
-        $this->tag = $tagPrefix . Uuid::uuid4()->toString();
+        // Ключом записи становится _id документа debug_index (ObjectId).
+        // tagPrefix больше не влияет на идентификатор; оставлен в DebugModule для совместимости конфигов.
+        $this->queryId = QueryId::generate();
+    }
+
+    /**
+     * @deprecated используйте $queryId
+     */
+    public function __get($name)
+    {
+        if ($name === 'tag') {
+            return $this->queryId;
+        }
+
+        return parent::__get($name);
+    }
+
+    /**
+     * @deprecated используйте isset($target->queryId)
+     */
+    public function __isset($name)
+    {
+        if ($name === 'tag') {
+            return true;
+        }
+
+        return parent::__isset($name);
     }
 
     /**
@@ -52,7 +80,7 @@ class LogTarget extends Target
 
         if ($dataStorage instanceof MongoDataStorage && $this->isMemoryPressureHigh()) {
             $this->ensureSummaryPerformanceMetrics($summary);
-            $dataStorage->setIndexData($this->tag, $summary);
+            $dataStorage->setIndexData($this->queryId, $summary);
             Yii::warning('Debug payload skipped due to memory pressure; index only saved.', __METHOD__);
             return;
         }
@@ -65,7 +93,7 @@ class LogTarget extends Target
                 $summary['debugPartial'] = 1;
                 $summary['debugPartialReason'] = 'memory-pressure';
                 $this->ensureSummaryPerformanceMetrics($summary);
-                $dataStorage->setIndexData($this->tag, $summary);
+                $dataStorage->setIndexData($this->queryId, $summary);
                 Yii::warning('Debug payload partially skipped due to memory pressure; index only saved.', __METHOD__);
                 return;
             }
@@ -80,7 +108,7 @@ class LogTarget extends Target
                     $summary['debugPartial'] = 1;
                     $summary['debugPartialReason'] = 'memory-pressure-before-encode';
                     $this->ensureSummaryPerformanceMetrics($summary);
-                    $dataStorage->setIndexData($this->tag, $summary);
+                    $dataStorage->setIndexData($this->queryId, $summary);
                     Yii::warning('Debug payload skipped before encode due to memory pressure; index only saved.', __METHOD__);
                     return;
                 }
@@ -88,11 +116,11 @@ class LogTarget extends Target
                     $summary['debugPartial'] = 1;
                     $summary['debugPartialReason'] = 'low-memory-headroom-before-encode';
                     $this->ensureSummaryPerformanceMetrics($summary);
-                    $dataStorage->setIndexData($this->tag, $summary);
+                    $dataStorage->setIndexData($this->queryId, $summary);
                     Yii::warning('Debug payload skipped because there is not enough free memory for encode; index only saved.', __METHOD__);
                     return;
                 }
-                $data[$id] = json_encode($panelData, JSON_UNESCAPED_UNICODE);
+                $data[$id] = json_encode($panelData, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
                 unset($panelData);
                 if (function_exists('gc_collect_cycles')) {
                     gc_collect_cycles();
@@ -105,7 +133,7 @@ class LogTarget extends Target
         $data['summary'] = $summary;
         $data['exceptions'] = $exceptions;
 
-        $this->module->getDataStorage()->setData($this->tag, $data);
+        $this->module->getDataStorage()->setData($this->queryId, $data);
     }
 
     private function isMemoryPressureHigh(): bool
@@ -177,14 +205,17 @@ class LogTarget extends Target
      * @return array
      * @see DefaultController
      */
-    public function loadTagToPanels($tag)
+    public function loadTagToPanels($queryId)
     {
-        $data = $this->module->getDataStorage()->getData($tag);
+        $data = $this->module->getDataStorage()->getData($queryId);
         $exceptions = $data['exceptions'] ?? [];
         foreach ($this->module->panels as $id => $panel) {
             if (isset($data[$id])) {
-                $panel->tag = $tag;
-                $panel->load(json_decode($data[$id], true));
+                $decoded = is_string($data[$id]) ? json_decode($data[$id], true) : $data[$id];
+                if (is_array($decoded)) {
+                    $panel->tag = $queryId;
+                    $panel->load($decoded);
+                }
             } else {
                 unset($this->module->panels[$id]);
             }
@@ -192,7 +223,7 @@ class LogTarget extends Target
                 $panel->setError($exceptions[$id]);
             }
         }
-        $this->module->getDataStorage()->setData($this->tag, $data);
+        $this->module->getDataStorage()->setData($queryId, $data);
 
         return $data;
     }
@@ -248,9 +279,8 @@ class LogTarget extends Target
         if ($request instanceof yii\console\Request) {
             $ip = exec('whoami');
         } elseif ($request instanceof yii\web\Request) {
-            $ip = !empty($request->headers->get(' X-Real-IP'))
-                ? $request->headers->get('X-Real-IP')
-                : $request->getUserIP();
+            $realIp = trim((string)$request->headers->get('X-Real-IP', ''));
+            $ip = $realIp !== '' ? $realIp : $request->getUserIP();
         }
 
         $userIdentity = Yii::$app->user->identity;
@@ -266,11 +296,10 @@ class LogTarget extends Target
         }
 
         $summary = [
-            'tag' => $this->tag,
             'url' => $request instanceof yii\console\Request ? "php yii " . implode(' ', $request->getParams()) : $request->getUrl(),
             'method' => $request instanceof yii\console\Request ? 'COMMAND' : $request->getMethod(),
             'ip' => $ip,
-            'time' => $_SERVER['REQUEST_TIME_FLOAT'],
+            'time' => $_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true),
             'statusCode' => $response instanceof yii\console\Response ? $response->exitStatus : $response->statusCode,
             'sqlCount' => $this->getSqlTotalCount(),
             'getParams' => SecretRedactor::redactValue(
@@ -283,32 +312,32 @@ class LogTarget extends Target
             'userId' => $userId,
         ];
 
-        $requestId = null;
         if ($request instanceof yii\web\Request) {
             $incoming = trim((string)$request->headers->get('X-Request-Id', ''));
-            $requestId = $incoming !== '' ? $incoming : $this->tag;
+            $summary['requestId'] = $incoming !== '' ? $incoming : $this->queryId;
         } else {
-            $requestId = $this->tag;
+            $summary['requestId'] = $this->queryId;
         }
-        $summary['requestId'] = $requestId;
+
         $summary['url'] = is_string($summary['url']) ? SecretRedactor::redact($summary['url']) : $summary['url'];
 
-        if (class_exists(\Magput\Logotel\Yii2\LogotelContext::class)) {
-            $traceId = \Magput\Logotel\Yii2\LogotelContext::traceId();
-            $spanId = \Magput\Logotel\Yii2\LogotelContext::spanId();
-            $logotelRequestId = \Magput\Logotel\Yii2\LogotelContext::requestId();
-            if (is_string($logotelRequestId) && $logotelRequestId !== '') {
-                $summary['requestId'] = $logotelRequestId;
+        // Корреляция берётся через единый адаптер, без прямых вызовов logotel из LogTarget.
+        $correlation = (new LogotelCorrelationAdapter())->current();
+        if ($correlation !== null) {
+            if ($correlation->requestId !== '') {
+                $summary['requestId'] = $correlation->requestId;
             }
-            if (is_string($traceId) && $traceId !== '') {
-                $summary['traceId'] = $traceId;
+            if ($correlation->traceId !== null && $correlation->traceId !== '') {
+                $summary['traceId'] = $correlation->traceId;
             }
-            if (is_string($spanId) && $spanId !== '') {
-                $summary['spanId'] = $spanId;
+            if ($correlation->spanId !== null && $correlation->spanId !== '') {
+                $summary['spanId'] = $correlation->spanId;
             }
-            $serviceName = \Magput\Logotel\Yii2\LogotelContext::get()->serviceName;
-            if (is_string($serviceName) && $serviceName !== '') {
-                $summary['serviceName'] = $serviceName;
+            if ($correlation->serviceName !== null && $correlation->serviceName !== '') {
+                $summary['serviceName'] = $correlation->serviceName;
+            }
+            if ($correlation->deploymentEnvironment !== null && $correlation->deploymentEnvironment !== '') {
+                $summary['deploymentEnvironment'] = $correlation->deploymentEnvironment;
             }
         }
 

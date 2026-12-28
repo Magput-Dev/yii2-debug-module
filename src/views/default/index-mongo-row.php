@@ -1,5 +1,6 @@
 <?php
 
+use Magput\Debug\DebugModule;
 use Magput\Debug\helpers\PostDataHelper;
 use yii\helpers\Html;
 use yii\helpers\Url;
@@ -70,6 +71,17 @@ $hasDbPanel = isset($panels['db']);
         <td><?= $postContent ?></td>
 
         <td><span class="badge <?= Html::encode($statusCodeClass) ?>"><?= Html::encode((string)$statusCode) ?></span></td>
+
+        <td>
+            <?php $partialWarning = DebugModule::partialWarning($data); ?>
+            <?php if ($partialWarning !== null): ?>
+                <?= Html::a(
+                    Html::tag('span', '&#x26a0; partial', ['class' => 'badge badge-warning']),
+                    ['view', 'tag' => $data['tag']],
+                    ['title' => $partialWarning]
+                ) ?>
+            <?php endif; ?>
+        </td>
 
         <td><?= Html::encode($data['userId'] ?? '') ?></td>
     </tr>

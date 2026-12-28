@@ -13,6 +13,8 @@ final class SecretRedactor
 {
     public const REDACTED = '[REDACTED]';
 
+    public const MIN_ENV_SECRET_LENGTH = 5;
+
     public const SENSITIVE_KEY = '/(password|passwd|passphrase|(?:^|[^a-z0-9])pass(?:$|[^a-z0-9])|secret|token|authorization|cookie|api[_-]?key|credit[_-]?card|card[_-]?number|(?:^|[^a-z0-9])cvv(?:$|[^a-z0-9])|(?:^|[^a-z0-9])cvc(?:$|[^a-z0-9])|(?:^|[^a-z0-9])pan(?:$|[^a-z0-9])|iban|payment|sms[_-]?code)/i';
 
     private const QUERY_SECRET = '/(?i)(?<![A-Za-z0-9_])(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie)(?:=|%3[Dd])[^\s&"\']*/';
@@ -57,8 +59,12 @@ final class SecretRedactor
                     if (!is_string($key) || !is_string($secret) || $secret === '') {
                         continue;
                     }
+                    // Короткие значения (≤ 4 символа) ломают обычный текст: "1", "dev", "prod", "s=1".
+                    if (strlen($secret) < self::MIN_ENV_SECRET_LENGTH) {
+                        continue;
+                    }
                     if (self::isSensitiveKey($key)) {
-                        $redacted = str_replace($secret, self::REDACTED, $redacted);
+                        $redacted = self::replaceToken($redacted, $secret);
                     }
                 }
             }
@@ -69,6 +75,9 @@ final class SecretRedactor
         }
     }
 
+    /**
+     * @return mixed
+     */
     public static function redactValue(mixed $value): mixed
     {
         try {
@@ -76,6 +85,21 @@ final class SecretRedactor
         } catch (Throwable) {
             return self::REDACTED;
         }
+    }
+
+    private static function replaceToken(string $text, string $secret): string
+    {
+        if ($text === '' || strpos($text, $secret) === false) {
+            return $text;
+        }
+
+        $pattern = '/(?<![A-Za-z0-9_])' . preg_quote($secret, '/') . '(?![A-Za-z0-9_])/';
+        $replaced = preg_replace($pattern, self::REDACTED, $text);
+        if (is_string($replaced)) {
+            return $replaced;
+        }
+
+        return str_replace($secret, self::REDACTED, $text);
     }
 
     private static function redactValueUnsafe(mixed $value): mixed
@@ -95,12 +119,11 @@ final class SecretRedactor
 
         if (is_object($value)) {
             if ($value instanceof Throwable) {
+                // Формат совпадает с Magput\Logotel\Logging\SecretRedactor.
                 return [
-                    'type' => $value::class,
-                    'message' => self::redact($value->getMessage()),
-                    'file' => $value->getFile(),
-                    'line' => $value->getLine(),
-                    'stacktrace' => self::redact($value->getTraceAsString()),
+                    'exception.type' => $value::class,
+                    'exception.message' => self::redact($value->getMessage()),
+                    'exception.stacktrace' => self::redact($value->getTraceAsString()),
                 ];
             }
 

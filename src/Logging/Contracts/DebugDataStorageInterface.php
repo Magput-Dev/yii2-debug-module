@@ -8,12 +8,19 @@ use Magput\Debug\Logging\Model\RequestLog;
 
 interface DebugDataStorageInterface
 {
-    public function getRequest(string $tag): ?RequestLog;
+    public function getRequest(string $queryId): ?RequestLog;
 
     /**
      * @return array<string, mixed>
      */
-    public function getData(string $tag): array;
+    public function getData(string $queryId): array;
 
-    public function deleteRequest(string $tag): void;
+    /**
+     * Дополняет/обновляет logData.http (заголовки, тела запроса/ответа).
+     *
+     * @param array<string, mixed> $http
+     */
+    public function appendHttpPayload(string $queryId, array $http): void;
+
+    public function deleteRequest(string $queryId): void;
 }

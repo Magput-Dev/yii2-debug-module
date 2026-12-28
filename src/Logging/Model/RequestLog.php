@@ -10,7 +10,7 @@ final class RequestLog
      * @param array<string, mixed> $summary
      */
     public function __construct(
-        public string $tag,
+        public string $queryId,
         public float $time,
         public ?string $method = null,
         public ?string $requestUrl = null,
@@ -28,12 +28,13 @@ final class RequestLog
     ) {}
 
     /**
+     * Документ debug_index без `tag`: ключом является `_id` (queryId).
+     *
      * @return array<string, mixed>
      */
     public function toIndexDocument(): array
     {
         $document = [
-            'tag' => $this->tag,
             'time' => (int)$this->time,
             'method' => $this->method,
             'requestUrl' => $this->requestUrl,

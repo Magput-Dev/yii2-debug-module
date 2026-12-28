@@ -8,7 +8,10 @@ use Magput\Debug\Logging\Model\ApplicationLog;
 
 interface ApplicationLogWriterInterface
 {
-    public function write(ApplicationLog $record): void;
+    /**
+     * Метод назван appendApplicationLog, чтобы не конфликтовать с RequestLogWriterInterface::write().
+     */
+    public function appendApplicationLog(ApplicationLog $record): void;
 
     /**
      * @param list<ApplicationLog> $records

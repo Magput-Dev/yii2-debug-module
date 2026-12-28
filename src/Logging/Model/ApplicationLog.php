@@ -22,7 +22,7 @@ final class ApplicationLog
         public ?string $requestId = null,
         public ?string $traceId = null,
         public ?string $spanId = null,
-        public ?string $tag = null,
+        public ?string $queryId = null,
     ) {}
 
     /**
@@ -43,5 +43,29 @@ final class ApplicationLog
             'traceId' => $this->traceId,
             'spanId' => $this->spanId,
         ];
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    public static function fromArray(array $payload, ?string $queryId = null): self
+    {
+        $context = is_array($payload['context'] ?? null) ? $payload['context'] : [];
+        $extra = is_array($payload['extra'] ?? null) ? $payload['extra'] : [];
+        $exception = is_array($payload['exception'] ?? null) ? $payload['exception'] : null;
+
+        return new self(
+            timestamp: (float)($payload['timestamp'] ?? 0),
+            level: (string)($payload['level'] ?? 'info'),
+            message: (string)($payload['message'] ?? ''),
+            channel: (string)($payload['channel'] ?? ($payload['category'] ?? 'app')),
+            context: $context,
+            extra: $extra,
+            exception: $exception,
+            requestId: isset($payload['requestId']) ? (string)$payload['requestId'] : null,
+            traceId: isset($payload['traceId']) ? (string)$payload['traceId'] : null,
+            spanId: isset($payload['spanId']) ? (string)$payload['spanId'] : null,
+            queryId: $queryId,
+        );
     }
 }

@@ -9,19 +9,26 @@ use Magput\Debug\Logging\Contracts\CorrelationContextInterface;
 use Magput\Debug\Logging\Context\LogContextHolder;
 use Magput\Debug\Logging\Model\ApplicationLog;
 use Magput\Debug\Logging\Redactor\SecretRedactor;
+use Magput\Debug\Logging\Support\QueryId;
+use Magput\Debug\Logging\Support\SafeDiagnostics;
 use Monolog\Handler\AbstractProcessingHandler;
 use Monolog\Level;
 use Monolog\LogRecord;
-use Ramsey\Uuid\Uuid;
 use Throwable;
 
 /**
- * Пишет application logs в debug_data.logData. Не создаёт OTel LogRecords.
+ * Пишет application logs в debug_data.logData.applicationLogs. Не создаёт OTel LogRecords.
  */
 final class MonologHandler extends AbstractProcessingHandler
 {
     /** @var list<ApplicationLog> */
     private array $buffer = [];
+
+    private ?string $fallbackQueryId = null;
+
+    private int $dropped = 0;
+
+    private bool $shutdownRegistered = false;
 
     /**
      * @param list<string> $channels
@@ -37,6 +44,13 @@ final class MonologHandler extends AbstractProcessingHandler
         private readonly bool $redactionEnabled = true,
     ) {
         parent::__construct($level, $bubble);
+
+        if (!$this->shutdownRegistered) {
+            $this->shutdownRegistered = true;
+            register_shutdown_function(function (): void {
+                $this->close();
+            });
+        }
     }
 
     protected function write(LogRecord $record): void
@@ -46,11 +60,23 @@ final class MonologHandler extends AbstractProcessingHandler
                 return;
             }
             if (count($this->buffer) >= $this->maxBuffer) {
+                $this->dropped++;
+                if ($this->dropped === 1 || $this->dropped % 100 === 0) {
+                    SafeDiagnostics::write(
+                        'Monolog debug handler buffer overflow: dropped ' . $this->dropped . ' records'
+                    );
+                }
+
                 return;
             }
 
             $context = $this->correlation->current();
-            $tag = $context?->tag ?? Uuid::uuid4()->toString();
+            // Вне HTTP-запроса queryId один на запуск процесса, а не новый на каждую запись.
+            $queryId = $context?->queryId;
+            if ($queryId === null || $queryId === '') {
+                $queryId = $this->fallbackQueryId ??= QueryId::generate();
+            }
+
             $exception = null;
             if (isset($record->context['exception']) && $record->context['exception'] instanceof Throwable) {
                 $exception = SecretRedactor::redactValue($record->context['exception']);
@@ -76,7 +102,7 @@ final class MonologHandler extends AbstractProcessingHandler
                 requestId: $context?->requestId,
                 traceId: $context?->traceId,
                 spanId: $context?->spanId,
-                tag: $tag,
+                queryId: $queryId,
             );
 
             if (count($this->buffer) >= $this->batchSize) {
@@ -99,21 +125,22 @@ final class MonologHandler extends AbstractProcessingHandler
             return;
         }
 
+        $batch = $this->buffer;
+        $this->buffer = [];
+
         try {
-            $this->writer->writeBatch($this->buffer);
+            $this->writer->writeBatch($batch);
         } catch (Throwable $e) {
             $this->diagnose($e);
-        } finally {
-            $this->buffer = [];
+            SafeDiagnostics::write(
+                'Monolog debug handler lost ' . count($batch) . ' records on flush',
+                $e
+            );
         }
     }
 
     private function diagnose(Throwable $error): void
     {
-        try {
-            fwrite(STDERR, SecretRedactor::redact('Monolog debug handler failed: ' . $error->getMessage()) . PHP_EOL);
-        } catch (Throwable) {
-            fwrite(STDERR, 'Monolog debug handler diagnostic failed' . PHP_EOL);
-        }
+        SafeDiagnostics::write('Monolog debug handler failed', $error);
     }
 }

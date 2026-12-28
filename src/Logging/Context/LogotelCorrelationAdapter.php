@@ -6,12 +6,19 @@ namespace Magput\Debug\Logging\Context;
 
 use Magput\Debug\Logging\Contracts\CorrelationContextInterface;
 use Magput\Debug\Logging\Model\LogContext;
+use Magput\Debug\Logging\Support\QueryId;
+use Throwable;
 
 /**
- * Опциональный адаптер к logotel. Не вызывает OTel API напрямую.
+ * Опциональный адаптер к logotel. OTel API напрямую не вызывает:
+ * traceId/spanId берутся через logotel\Yii2\LogotelContext.
  */
 final class LogotelCorrelationAdapter implements CorrelationContextInterface
 {
+    private ?string $memoRequestId = null;
+
+    private ?string $memoQueryId = null;
+
     public function __construct(
         private readonly ?CorrelationContextInterface $fallback = null,
     ) {}
@@ -25,36 +32,61 @@ final class LogotelCorrelationAdapter implements CorrelationContextInterface
         $spanId = $fallback?->spanId;
         $serviceName = $fallback?->serviceName;
         $deploymentEnvironment = $fallback?->deploymentEnvironment;
-        $tag = $fallback?->tag;
+        $queryId = $fallback?->queryId;
         $startedAt = $fallback?->startedAt;
 
-        if (class_exists(\Magput\Logotel\Yii2\LogotelContext::class)) {
-            $yiiRequestId = \Magput\Logotel\Yii2\LogotelContext::requestId();
-            if (is_string($yiiRequestId) && $yiiRequestId !== '') {
-                $requestId = $yiiRequestId;
-            }
-            $yiiServiceName = \Magput\Logotel\Yii2\LogotelContext::get()->serviceName;
-            if (is_string($yiiServiceName) && $yiiServiceName !== '') {
-                $serviceName = $yiiServiceName;
+        $yiiContextClass = 'Magput\\Logotel\\Yii2\\LogotelContext';
+        if (class_exists($yiiContextClass)) {
+            try {
+                $yiiRequestId = $yiiContextClass::requestId();
+                if (is_string($yiiRequestId) && $yiiRequestId !== '') {
+                    $requestId = $yiiRequestId;
+                }
+                $yiiTraceId = $yiiContextClass::traceId();
+                if (is_string($yiiTraceId) && $yiiTraceId !== '') {
+                    $traceId = $yiiTraceId;
+                }
+                $yiiSpanId = $yiiContextClass::spanId();
+                if (is_string($yiiSpanId) && $yiiSpanId !== '') {
+                    $spanId = $yiiSpanId;
+                }
+                $yiiServiceName = $yiiContextClass::get()->serviceName;
+                if (is_string($yiiServiceName) && $yiiServiceName !== '') {
+                    $serviceName = $yiiServiceName;
+                }
+            } catch (Throwable) {
+                // logotel недоступен/не инициализирован — остаёмся на fallback
             }
         }
 
-        if (class_exists(\Magput\Logotel\Logging\CorrelationIds::class)) {
-            $traceId = \Magput\Logotel\Logging\CorrelationIds::traceId() ?? $traceId;
-            $spanId = \Magput\Logotel\Logging\CorrelationIds::spanId() ?? $spanId;
+        if ($deploymentEnvironment === null || $deploymentEnvironment === '') {
+            $env = $_ENV['DEPLOYMENT_ENVIRONMENT'] ?? ($_SERVER['DEPLOYMENT_ENVIRONMENT'] ?? ($_ENV['APP_ENV'] ?? null));
+            if (is_string($env) && $env !== '') {
+                $deploymentEnvironment = $env;
+            }
         }
 
-        if ($requestId === null && $tag === null && $fallback === null) {
+        if ($requestId === null && $queryId === null && $fallback === null) {
             return null;
         }
 
-        $resolvedRequestId = $requestId ?? $tag ?? '';
+        $resolvedRequestId = $requestId ?? $queryId ?? '';
         if ($resolvedRequestId === '') {
             return $fallback;
         }
 
+        if ($queryId === null || $queryId === '') {
+            if ($this->memoRequestId === $resolvedRequestId && $this->memoQueryId !== null) {
+                $queryId = $this->memoQueryId;
+            } else {
+                $queryId = QueryId::generate();
+                $this->memoRequestId = $resolvedRequestId;
+                $this->memoQueryId = $queryId;
+            }
+        }
+
         return new LogContext(
-            tag: $tag ?? $resolvedRequestId,
+            queryId: $queryId,
             requestId: $resolvedRequestId,
             traceId: $traceId,
             spanId: $spanId,

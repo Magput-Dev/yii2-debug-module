@@ -7,7 +7,7 @@ namespace Magput\Debug\Logging\Model;
 final class LogContext
 {
     public function __construct(
-        public string $tag,
+        public string $queryId,
         public string $requestId,
         public ?string $traceId = null,
         public ?string $spanId = null,

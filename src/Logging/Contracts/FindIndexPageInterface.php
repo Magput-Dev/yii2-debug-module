@@ -13,5 +13,5 @@ interface FindIndexPageInterface
      */
     public function findIndexPage(array $filters, int $limit = 50, ?array $cursor = null): array;
 
-    public function getLatestTag(): ?string;
+    public function getLatestId(): ?string;
 }
