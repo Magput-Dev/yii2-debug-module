@@ -5,15 +5,26 @@ declare(strict_types=1);
 namespace Magput\Debug\data;
 
 use Magput\Debug\DebugModule;
-use Exception;
-use MongoDB\BSON\ObjectId;
-use MongoDB\BSON\UTCDateTime;
+use Magput\Debug\Logging\Contracts\ApplicationLogReaderInterface;
+use Magput\Debug\Logging\Contracts\DebugDataStorageInterface;
+use Magput\Debug\Logging\Contracts\FindIndexPageInterface;
+use Magput\Debug\Logging\Model\ApplicationLog;
+use Magput\Debug\Logging\Model\RequestLog;
+use Magput\Debug\Logging\Storage\MongoLogStorage;
+use Magput\Debug\Logging\Storage\PayloadTruncator;
+use Magput\Debug\Logging\Storage\YiiMongoCollectionAdapter;
+use Magput\Debug\Logging\Support\SafeDiagnostics;
+use Throwable;
 use yii\base\Component;
 use yii\di\Instance;
 use yii\mongodb\Collection;
 use yii\mongodb\Connection as MongoConnection;
 
-class MongoDataStorage extends Component implements DataStorage
+class MongoDataStorage extends Component implements
+    DataStorage,
+    FindIndexPageInterface,
+    DebugDataStorageInterface,
+    ApplicationLogReaderInterface
 {
     /** @var string Mongo connection component id */
     public string $mongoComponent = 'mongodbForLogs';
@@ -21,7 +32,7 @@ class MongoDataStorage extends Component implements DataStorage
     /** @var string Collection with full debug payload */
     public string $dataCollectionName = 'debug_data';
 
-    /** @var string Collection with manifest/index (tag + summary) */
+    /** @var string Collection with manifest/index (summary) */
     public string $indexCollectionName = 'debug_index';
 
     /**
@@ -29,6 +40,41 @@ class MongoDataStorage extends Component implements DataStorage
      * the oldest ones will be removed.
      */
     public int $historySize = 50;
+
+    public int $maxDocumentBytes = PayloadTruncator::DEFAULT_MAX_DOCUMENT_BYTES;
+
+    public int $maxStringBytes = PayloadTruncator::DEFAULT_MAX_STRING_BYTES;
+
+    /**
+     * Таймауты выделенного соединения debug-хранилища для записи (не мутируют общий mongoComponent).
+     * Переопределяют одноимённые опции из mongoComponent только для debug-соединения.
+     *
+     * @var array{serverSelectionTimeoutMS?: int, connectTimeoutMS?: int, socketTimeoutMS?: int, maxPoolSize?: int, w?: mixed}
+     */
+    public array $mongoTimeouts = [
+        'serverSelectionTimeoutMS' => 300,
+        'connectTimeoutMS' => 300,
+        'socketTimeoutMS' => 3000,
+    ];
+
+    /**
+     * Таймауты отдельного соединения для чтения UI (страница списка, деталка, API).
+     * socketTimeoutMS должен покрывать передачу документа debug_data до maxDocumentBytes,
+     * иначе чтение большого документа из Debugger падало бы по таймауту записи.
+     *
+     * @var array{serverSelectionTimeoutMS?: int, connectTimeoutMS?: int, socketTimeoutMS?: int, maxPoolSize?: int, w?: mixed}
+     */
+    public array $mongoReadTimeouts = [
+        'serverSelectionTimeoutMS' => 300,
+        'connectTimeoutMS' => 300,
+        'socketTimeoutMS' => 15000,
+    ];
+
+    /** @var array{enabled?: bool, extraKeys?: list<string>} */
+    public array $redaction = [
+        'enabled' => true,
+        'extraKeys' => [],
+    ];
 
     /** @var DebugModule */
     private DebugModule $module;
@@ -42,19 +88,59 @@ class MongoDataStorage extends Component implements DataStorage
     /** @var Collection */
     private Collection $indexCollection;
 
-    private const RESERVED_INDEX_KEYS = ['processingTime', 'ip', 'peakMemory', 'method', 'statusCode', 'tag', 'time', 'userId'];
+    private ?MongoLogStorage $logStorage = null;
+
+    /** Хранилище на соединении с таймаутами чтения UI; null — если не создано. */
+    private ?MongoLogStorage $readStorage = null;
 
     public function init(): void
     {
         parent::init();
 
         try {
-            $this->mongo = Instance::ensure($this->mongoComponent, MongoConnection::class);
+            $source = Instance::ensure($this->mongoComponent, MongoConnection::class);
+            $this->mongo = $this->createDedicatedConnection($source, $this->mongoTimeouts);
             $this->dataCollection = $this->mongo->getCollection($this->dataCollectionName);
             $this->indexCollection = $this->mongo->getCollection($this->indexCollectionName);
-        } catch (Exception $e) {
-            return;
+            $extraKeys = $this->redaction['extraKeys'] ?? [];
+            \Magput\Debug\Logging\Redactor\SecretRedactor::setExtraKeys(is_array($extraKeys) ? $extraKeys : []);
+            $this->logStorage = new MongoLogStorage(
+                new YiiMongoCollectionAdapter($this->dataCollection),
+                new YiiMongoCollectionAdapter($this->indexCollection),
+                new PayloadTruncator($this->maxDocumentBytes, $this->maxStringBytes),
+                (bool)($this->redaction['enabled'] ?? true),
+            );
+            $this->readStorage = $this->createReadStorage($source);
+        } catch (Throwable $e) {
+            SafeDiagnostics::write('Mongo debug storage is not initialized', $e);
         }
+    }
+
+    /**
+     * Отдельное соединение с таймаутами чтения UI: большой документ debug_data
+     * не должен читаться с таймаутом записи. Соединение ленивое — MongoDB-клиент
+     * подключается только при первом запросе.
+     */
+    private function createReadStorage(MongoConnection $source): ?MongoLogStorage
+    {
+        if ($this->mongoReadTimeouts === $this->mongoTimeouts) {
+            return null;
+        }
+
+        $connection = $this->createDedicatedConnection($source, $this->mongoReadTimeouts);
+
+        return new MongoLogStorage(
+            new YiiMongoCollectionAdapter($connection->getCollection($this->dataCollectionName)),
+            new YiiMongoCollectionAdapter($connection->getCollection($this->indexCollectionName)),
+            new PayloadTruncator($this->maxDocumentBytes, $this->maxStringBytes),
+            (bool)($this->redaction['enabled'] ?? true),
+        );
+    }
+
+    /** Хранилище для чтения: отдельное соединение с таймаутами UI, если создано. */
+    private function reader(): ?MongoLogStorage
+    {
+        return $this->readStorage ?? $this->logStorage;
     }
 
     /**
@@ -66,80 +152,54 @@ class MongoDataStorage extends Component implements DataStorage
     }
 
     /**
-     * @param string $tag
+     * @param string $queryId hex _id записи debug_index (query_id в debug_data)
      */
-    public function getData($tag): array
+    public function getData($queryId): array
     {
-        if (!isset($this->dataCollection) || empty($tag)) {
+        if ($this->reader() === null || empty($queryId)) {
             return [];
         }
 
-        $doc = $this->dataCollection->findOne(
-            ['tag' => (string)$tag],
-            ['logData' => 1],
-        );
-
-        if (!$doc || !isset($doc['logData']) || !is_array($doc['logData'])) {
-            return [];
-        }
-
-        return $doc['logData'];
+        return $this->reader()->getData((string)$queryId);
     }
 
     /**
-     * @param string $tag
+     * @param string $queryId
      * @param array $data
-     *
-     * @throws \yii\mongodb\Exception
      */
-    public function setData($tag, $data): void
+    public function setData($queryId, $data): void
     {
-        if (!isset($this->dataCollection) || !isset($this->indexCollection) || !is_array($data)) {
+        if ($this->logStorage === null || !is_array($data)) {
             return;
         }
 
+        $queryId = (string)$queryId;
         $time = (int)($data['summary']['time'] ?? time());
-
-        $log = [
-            'tag' => $tag,
-            'logData' => $data,
-            'date' => new UTCDateTime($time * 1000),
-            'time' => $time,
-        ];
-
-        /**
-         * $tag генерируется как uuid на каждый запрос, поэтому логичнее делать insert,
-         * а не update(..., upsert=true): upsert требует проверки наличия документа по `tag`.
-         */
-        try {
-            $this->dataCollection->insert($log);
-        } catch (Exception $e) {
-            /** На случай коллизии/уникального индекса (редко) откатываемся на upsert */
-            $this->dataCollection->update(
-                ['tag' => $tag],
-                ['$set' => $log],
-                ['upsert' => true],
-            );
+        $prepared = $this->logStorage->writeDataDocument($queryId, $data, $time);
+        $summary = $data['summary'] ?? [];
+        if (!is_array($summary)) {
+            $summary = [];
+        }
+        if ($prepared['truncated']) {
+            $summary['debugPartial'] = 1;
+            $summary['debugPartialReason'] = $prepared['reason'] ?? 'truncated';
         }
 
-        $this->updateIndex($tag, $data['summary'] ?? []);
+        $this->logStorage->writeIndexFromSummary($queryId, $summary);
     }
 
     /**
      * Writes only index document without full payload.
      *
-     * @param string $tag
      * @param array $summary
-     *
-     * @throws \yii\mongodb\Exception
      */
-    public function setIndexData(string $tag, array $summary): void
+    public function setIndexData(string $queryId, array $summary): void
     {
-        if (!isset($this->indexCollection)) {
+        if ($this->logStorage === null) {
             return;
         }
 
-        $this->updateIndex($tag, $summary);
+        $this->logStorage->writeIndexFromSummary($queryId, $summary);
     }
 
     public function getDataManifest($forceReload = false): array
@@ -147,185 +207,86 @@ class MongoDataStorage extends Component implements DataStorage
         return [];
     }
 
-    /**
-     * @param string $tag
-     * @param array $summary
-     *
-     * @throws \yii\mongodb\Exception
-     */
-    private function updateIndex(string $tag, array $summary): void
-    {
-        if (!isset($this->indexCollection)) {
-            return;
-        }
-
-        $time = (int)($summary['time'] ?? time());
-
-        $newData = [
-            'date' => new UTCDateTime($time * 1000),
-            'ip' => $summary['ip'] ?? null,
-            'method' => $summary['method'] ?? null,
-            'peakMemory' => $summary['peakMemory'] ?? null,
-            'processingTime' => $summary['processingTime'] ?? null,
-            'requestUrl' => $summary['url'] ?? null,
-            'statusCode' => $summary['statusCode'] ?? null,
-            'summary' => array_diff_key(
-                $summary,
-                array_flip(self::RESERVED_INDEX_KEYS),
-            ),
-            'tag' => $tag,
-            'time' => $time,
-            'userId' => $summary['userId'] ?? null,
-        ];
-
-        /**
-         * $tag генерируется как uuid на каждый запрос, поэтому логичнее делать insert,
-         * а не update(..., upsert=true): upsert требует проверки наличия документа по `tag`.
-         */
-        try {
-            $this->indexCollection->insert($newData);
-        } catch (Exception $e) {
-            /** На случай коллизии/уникального индекса откатываемся на upsert */
-            $this->indexCollection->update(
-                ['tag' => $tag],
-                ['$set' => $newData],
-                ['upsert' => true],
-            );
-        }
-    }
-
     public function findIndexPage(array $filters, int $limit = 50, ?array $cursor = null): array
     {
-        if (!isset($this->indexCollection)) {
+        if ($this->reader() === null) {
             return ['items' => [], 'nextCursor' => null];
         }
 
-        $baseQuery = $this->buildIndexQuery($filters);
-
-        $cursorQuery = null;
-        if ($cursor && isset($cursor['id']) && $cursor['id'] !== '') {
-            try {
-                $cursorQuery = ['_id' => ['$lt' => new ObjectId((string)$cursor['id'])]];
-            } catch (Exception $e) {
-                $cursorQuery = null;
-            }
-        }
-
-        if (!empty($baseQuery) && $cursorQuery !== null) {
-            $condition = ['$and' => [$baseQuery, $cursorQuery]];
-        } elseif (!empty($baseQuery)) {
-            $condition = $baseQuery;
-        } elseif ($cursorQuery !== null) {
-            $condition = $cursorQuery;
-        } else {
-            $condition = [];
-        }
-
-        $cursorDb = $this->indexCollection->find(
-            condition: $condition,
-            fields: [
-                'tag' => 1,
-                'time' => 1,
-                'ip' => 1,
-                'method' => 1,
-                'statusCode' => 1,
-                'requestUrl' => 1,
-                'processingTime' => 1,
-                'peakMemory' => 1,
-                'summary' => 1,
-                'userId' => 1,
-            ],
-            options: [
-                'sort' => ['_id' => -1],
-                'limit' => $limit,
-            ],
-        );
-
-        $items = [];
-        $last = null;
-        foreach ($cursorDb as $doc) {
-            $tag = (string)($doc['tag'] ?? '');
-            if ($tag === '') {
-                continue;
-            }
-            $items[] = $doc;
-            $lastId = isset($doc['_id']) ? (string)$doc['_id'] : '';
-            if ($lastId !== '') {
-                $last = ['id' => $lastId];
-            }
-        }
-
-        return [
-            'items' => $items,
-            'nextCursor' => $last ?: null,
-        ];
+        return $this->reader()->findIndexPage($filters, $limit, $cursor);
     }
 
-    private function buildIndexQuery(array $filters): array
+    public function getLatestId(): ?string
     {
-        $clauses = [];
+        return $this->reader()?->getLatestId();
+    }
 
-        if (isset($filters['tag']) && trim((string)$filters['tag']) !== '') {
-            $clauses[] = ['tag' => trim((string)$filters['tag'])];
-        }
+    public function getRequest(string $queryId): ?RequestLog
+    {
+        return $this->reader()?->getRequest($queryId);
+    }
 
-        if (!empty($filters['ip'])) {
-            $clauses[] = ['ip' => (string)$filters['ip']];
-        }
+    public function appendHttpPayload(string $queryId, array $http): void
+    {
+        $this->logStorage?->appendHttpPayload($queryId, $http);
+    }
 
-        if (isset($filters['method']) && trim((string)$filters['method']) !== '') {
-            $clauses[] = ['method' => mb_strtoupper(trim((string)$filters['method']))];
-        }
+    public function deleteRequest(string $queryId): void
+    {
+        $this->logStorage?->deleteRequest($queryId);
+    }
 
-        if (isset($filters['statusCode']) && $filters['statusCode'] !== '') {
-            $clauses[] = ['statusCode' => (int)$filters['statusCode']];
-        }
-
-        if (!empty($filters['postData'])) {
-            $clauses[] = [
-                'summary.postData' => [
-                    '$regex' => (string)$filters['postData'],
-                    '$options' => 'i',
-                ],
-            ];
-        }
-
-        if (!empty($filters['url'])) {
-            $clauses[] = [
-                'requestUrl' => [
-                    '$regex' => preg_quote((string)$filters['url'], '/'),
-                    '$options' => 'i',
-                ],
-            ];
+    public function findApplicationLogs(
+        string $queryId,
+        array $filters = [],
+        int $limit = 100,
+        ?array $cursor = null,
+    ): array {
+        if ($this->reader() === null) {
+            return ['items' => [], 'nextCursor' => null];
         }
 
-        if (!empty($filters['userId'])) {
-            $clauses[] = [
-                'userId' => [
-                    '$regex' => $filters['userId'],
-                    '$options' => 'i',
-                ],
-            ];
+        return $this->reader()->findApplicationLogs($queryId, $filters, $limit, $cursor);
+    }
+
+    /**
+     * Создаёт отдельное соединение для debug-логов, чтобы не менять опции
+     * общего компонента mongoComponent (которым пользуются другие потребители).
+     *
+     * @param array<string, mixed> $timeouts
+     */
+    private function createDedicatedConnection(MongoConnection $source, array $timeouts): MongoConnection
+    {
+        $options = is_array($source->options) ? $source->options : [];
+        foreach ($timeouts as $key => $value) {
+            if ($value === null || $value === '') {
+                continue;
+            }
+            // Таймауты debug-соединения важнее общих опций mongoComponent.
+            $options[$key] = $value;
         }
 
-        $range = [];
-        if (!empty($filters['timeFrom'])) {
-            $range['$gte'] = (int)$filters['timeFrom'];
-        }
-        if (!empty($filters['timeTo'])) {
-            $range['$lte'] = (int)$filters['timeTo'];
-        }
-        if (!empty($range)) {
-            $clauses[] = ['time' => $range];
+        $config = [
+            'dsn' => $source->dsn,
+            'options' => $options,
+            'driverOptions' => $source->driverOptions,
+            'enableLogging' => $source->enableLogging,
+            'enableProfiling' => $source->enableProfiling,
+            'globalExecOptions' => $source->globalExecOptions,
+            'fileStreamProtocol' => $source->fileStreamProtocol,
+            'fileStreamWrapperClass' => $source->fileStreamWrapperClass,
+            'typeMap' => $source->typeMap,
+        ];
+
+        try {
+            $defaultDatabase = $source->getDefaultDatabaseName();
+            if (is_string($defaultDatabase) && $defaultDatabase !== '') {
+                $config['defaultDatabaseName'] = $defaultDatabase;
+            }
+        } catch (Throwable) {
+            // имя БД определится из dsn
         }
 
-        if (count($clauses) === 0) {
-            return [];
-        }
-        if (count($clauses) === 1) {
-            return $clauses[0];
-        }
-
-        return ['$and' => $clauses];
+        return new MongoConnection($config);
     }
 }

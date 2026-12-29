@@ -8,6 +8,9 @@ use Magput\Debug\data\Debug;
 use Magput\Debug\data\MongoDataStorage;
 use Magput\Debug\DebugModule;
 use Magput\Debug\helpers\JsonHelper;
+use Magput\Debug\Logging\Contracts\ApplicationLogReaderInterface;
+use Magput\Debug\Logging\Contracts\DebugDataStorageInterface;
+use Magput\Debug\Logging\Model\ApplicationLog;
 use Yii;
 use yii\data\ArrayDataProvider;
 use yii\web\Controller;
@@ -37,6 +40,12 @@ class DefaultController extends Controller
      * @var array the summary data (e.g. URL, time)
      */
     public $summary;
+
+    /** @var list<ApplicationLog> application logs текущей записи (для view-mongo) */
+    public array $applicationLogs = [];
+
+    /** @var array<string, mixed>|null http payload текущей записи (для view-mongo) */
+    public ?array $httpPayload = null;
 
     /**
      * {@inheritdoc}
@@ -74,7 +83,7 @@ class DefaultController extends Controller
 
             $rows = [];
             foreach ($page['items'] as $log) {
-                $tag = (string)($log['tag'] ?? '');
+                $tag = (string)($log['_id'] ?? ($log['tag'] ?? ''));
                 if ($tag === '') {
                     continue;
                 }
@@ -82,9 +91,12 @@ class DefaultController extends Controller
                 $summary = (isset($log['summary']) && is_array($log['summary']))
                     ? $log['summary']
                     : JsonHelper::decode(
-                        json: $log['summary'],
+                        json: $log['summary'] ?? '',
                         default: []
                     );
+                if (!is_array($summary)) {
+                    $summary = [];
+                }
 
                 // ВАЖНО: сопоставляем requestUrl -> url, чтобы работал ваш столбец 'url'
                 $rows[] = array_merge($summary, [
@@ -112,7 +124,7 @@ class DefaultController extends Controller
                 'sort' => [
                     'defaultOrder' => ['time' => SORT_DESC],
                     'attributes' => [
-                        'tag', 'time', 'processingTime', 'peakMemory', 'method', 'url', 'statusCode', 'sqlCount',
+                        'tag', 'time', 'processingTime', 'peakMemory', 'method', 'url', 'statusCode', 'sqlCount', 'debugPartial',
                     ],
                 ],
             ]);
@@ -170,14 +182,20 @@ class DefaultController extends Controller
 
         if ($dataStorage instanceof MongoDataStorage) {
             if ($tag === null) {
-                $tag = $dataStorage->getLatestTag();
+                $tag = $dataStorage->getLatestId();
+            }
+            if ($tag === null || $tag === '') {
+                throw new NotFoundHttpException('Unable to find latest debug data.');
             }
 
             $this->loadDataDirect($tag);
 
-            $activePanel = $this->module->panels[$panel] ?? $this->module->panels[$this->module->defaultPanel];
+            $activePanel = $this->module->panels[$panel] ?? $this->module->panels[$this->module->defaultPanel] ?? reset($this->module->panels);
+            if ($activePanel === false) {
+                $activePanel = null;
+            }
 
-            if ($activePanel->hasError()) {
+            if ($activePanel !== null && $activePanel->hasError()) {
                 Yii::$app->errorHandler->handleException($activePanel->getError());
             }
 
@@ -187,6 +205,8 @@ class DefaultController extends Controller
                 'manifest' => [],
                 'panels' => $this->module->panels,
                 'activePanel' => $activePanel,
+                'applicationLogs' => $this->applicationLogs,
+                'httpPayload' => $this->httpPayload,
             ]);
         }
 
@@ -288,23 +308,49 @@ class DefaultController extends Controller
 
     public function loadDataDirect(string $tag, int $maxRetry = 0): void
     {
-        for ($retry = 0; $retry <= $maxRetry; ++$retry) {
-            $data = $this->module->getDataStorage()->getData($tag);
+        $dataStorage = $this->module->getDataStorage();
 
-            if (!empty($data) && isset($data['summary'])) {
+        for ($retry = 0; $retry <= $maxRetry; ++$retry) {
+            $data = $dataStorage->getData($tag);
+            $request = $dataStorage instanceof DebugDataStorageInterface
+                ? $dataStorage->getRequest($tag)
+                : null;
+
+            if ((!empty($data) && isset($data['summary'])) || $request !== null) {
                 $exceptions = $data['exceptions'] ?? [];
 
                 foreach ($this->module->panels as $id => $panel) {
                     if (isset($data[$id])) {
                         $panel->tag = $tag;
-                        $panel->load(json_decode($data[$id], true));
+                        $decoded = is_string($data[$id]) ? json_decode($data[$id], true) : $data[$id];
+                        if (is_array($decoded)) {
+                            $panel->load($decoded);
+                        }
                     }
                     if (isset($exceptions[$id])) {
                         $panel->setError($exceptions[$id]);
                     }
                 }
 
-                $this->summary = $data['summary'];
+                $this->summary = is_array($data['summary'] ?? null)
+                    ? $data['summary']
+                    : ($request?->summary ?? []);
+                $this->summary['tag'] = $this->summary['tag'] ?? $tag;
+                if ($request !== null) {
+                    $this->summary['tag'] = $this->summary['tag'] ?? $request->queryId;
+                    $this->summary['method'] = $this->summary['method'] ?? $request->method;
+                    $this->summary['url'] = $this->summary['url'] ?? $request->requestUrl;
+                    $this->summary['statusCode'] = $this->summary['statusCode'] ?? $request->statusCode;
+                    $this->summary['ip'] = $this->summary['ip'] ?? $request->ip;
+                    $this->summary['time'] = $this->summary['time'] ?? $request->time;
+                    if (!empty($request->summary['debugPartial'])) {
+                        $this->summary['debugPartial'] = $request->summary['debugPartial'];
+                        $this->summary['debugPartialReason'] = $request->summary['debugPartialReason'] ?? null;
+                    }
+                }
+
+                $this->httpPayload = is_array($data['http'] ?? null) ? $data['http'] : null;
+                $this->applicationLogs = $this->collectApplicationLogs($tag, $data);
                 return;
             }
 
@@ -312,6 +358,65 @@ class DefaultController extends Controller
         }
 
         throw new NotFoundHttpException("Unable to find debug data tagged with '{$tag}'.");
+    }
+
+    /**
+     * @param array<string, mixed> $logData
+     * @return list<ApplicationLog>
+     */
+    private function collectApplicationLogs(string $queryId, array $logData): array
+    {
+        $raw = $logData['applicationLogs'] ?? null;
+        if (!is_array($raw)) {
+            return [];
+        }
+
+        $logs = [];
+        foreach ($raw as $payload) {
+            if (is_array($payload)) {
+                $logs[] = ApplicationLog::fromArray($payload, $queryId);
+            }
+        }
+        usort($logs, static fn (ApplicationLog $a, ApplicationLog $b): int => $a->timestamp <=> $b->timestamp);
+
+        return $logs;
+    }
+
+    /**
+     * JSON API application logs по query_id (доступ — через checkAccess модуля).
+     *
+     * @return array<string, mixed>
+     */
+    public function actionApplicationLogs($tag = null)
+    {
+        Yii::$app->response->format = Response::FORMAT_JSON;
+
+        $dataStorage = $this->module->getDataStorage();
+        if (!$dataStorage instanceof ApplicationLogReaderInterface || $tag === null || $tag === '') {
+            return ['items' => [], 'nextCursor' => null];
+        }
+
+        $filters = [
+            'level' => Yii::$app->request->get('level'),
+            'channel' => Yii::$app->request->get('channel'),
+            'requestId' => Yii::$app->request->get('requestId'),
+            'traceId' => Yii::$app->request->get('traceId'),
+            'timeFrom' => Yii::$app->request->get('timeFrom'),
+            'timeTo' => Yii::$app->request->get('timeTo'),
+        ];
+        $limit = (int)Yii::$app->request->get('limit', 100);
+        $offset = Yii::$app->request->get('cursorOffset');
+        $cursor = $offset !== null && $offset !== '' ? ['offset' => (int)$offset] : null;
+
+        $page = $dataStorage->findApplicationLogs((string)$tag, $filters, $limit, $cursor);
+        $items = array_map(static function (ApplicationLog $log): array {
+            return $log->toArray() + ['queryId' => $log->queryId];
+        }, $page['items']);
+
+        return [
+            'items' => $items,
+            'nextCursor' => $page['nextCursor'],
+        ];
     }
 
     public function actionList()
@@ -339,7 +444,7 @@ class DefaultController extends Controller
         // Приводим документы к "manifest-like" структуре, которую ожидают ваши колонки
         $rows = [];
         foreach ($page['items'] as $doc) {
-            $tag = (string)($doc['tag'] ?? '');
+            $tag = (string)($doc['_id'] ?? ($doc['tag'] ?? ''));
             if ($tag === '') {
                 continue;
             }

@@ -1,5 +1,6 @@
 <?php
 
+use Magput\Debug\DebugModule;
 use Magput\Debug\panels\CustomDbPanel;
 use Magput\Debug\helpers\PostDataHelper;
 use yii\data\ArrayDataProvider;
@@ -262,6 +263,27 @@ $this->title = 'Yii Debugger';
                         },
                         'format' => 'raw',
                         'label' => 'Status code'
+                    ],
+                    [
+                        'attribute' => 'debugPartial',
+                        'label' => '',
+                        'headerOptions' => [
+                            'style' => 'width: 70px;',
+                        ],
+                        'value' => function ($data) {
+                            $warning = DebugModule::partialWarning(is_array($data) ? $data : []);
+                            if ($warning === null) {
+                                return '';
+                            }
+
+                            return Html::a(
+                                Html::tag('span', '&#x26a0; partial', ['class' => 'badge badge-warning']),
+                                ['view', 'tag' => $data['tag']],
+                                ['title' => $warning]
+                            );
+                        },
+                        'format' => 'raw',
+                        'filter' => false,
                     ],
                     [
                         'attribute' => 'userId',

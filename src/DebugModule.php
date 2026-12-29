@@ -310,6 +310,14 @@ class DebugModule extends Module implements BootstrapInterface
         /* @var $app \yii\base\Application */
         $app->getLog()->targets['debug'] = $this->logTarget;
 
+        // Новый _id (queryId) на каждый запрос/команду: в долгоживущем процессе
+        // (очереди, RoadRunner) иначе все задачи перезаписывали бы один документ.
+        $app->on(Application::EVENT_BEFORE_REQUEST, function (): void {
+            if ($this->logTarget instanceof LogTarget) {
+                $this->logTarget->beginRequestCycle();
+            }
+        });
+
         // delay attaching event handler to the view component after it is fully configured
         if (YII_ENV_DEV) {
             $app->on(Application::EVENT_BEFORE_REQUEST, function () use ($app) {
@@ -386,12 +394,13 @@ class DebugModule extends Module implements BootstrapInterface
         if (!$this->checkAccess()) {
             return;
         }
+        $queryId = $this->logTarget->queryId();
         $url = Url::toRoute([
             '/' . $this->getUniqueId() . '/default/view',
-            'tag' => $this->logTarget->tag,
+            'tag' => $queryId,
         ]);
         $event->sender->getHeaders()
-            ->set('X-Debug-Tag', $this->logTarget->tag)
+            ->set('X-Debug-Tag', $queryId)
             ->set('X-Debug-Duration', number_format((microtime(true) - YII_BEGIN_TIME) * 1000 + 1))
             ->set('X-Debug-Link', $url);
     }
@@ -412,7 +421,7 @@ class DebugModule extends Module implements BootstrapInterface
     {
         $url = Url::toRoute([
             '/' . $this->getUniqueId() . '/default/toolbar',
-            'tag' => $this->logTarget->tag,
+            'tag' => $this->logTarget->queryId(),
         ]);
 
         if (!empty($this->skipAjaxRequestUrl)) {
@@ -545,6 +554,22 @@ class DebugModule extends Module implements BootstrapInterface
             return Yii::$app->extensions[$extensionName]['version'];
         }
         return parent::defaultVersion();
+    }
+
+    /**
+     * Единый текст предупреждения о частичной записи для списка и деталки.
+     *
+     * @param array<string, mixed> $summary
+     */
+    public static function partialWarning(array $summary): ?string
+    {
+        if (empty($summary['debugPartial'])) {
+            return null;
+        }
+
+        $reason = trim((string)($summary['debugPartialReason'] ?? ''));
+
+        return 'Debug payload is partial' . ($reason !== '' ? ': ' . $reason : '') . '.';
     }
 
     /**
