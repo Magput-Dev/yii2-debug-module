@@ -310,6 +310,14 @@ class DebugModule extends Module implements BootstrapInterface
         /* @var $app \yii\base\Application */
         $app->getLog()->targets['debug'] = $this->logTarget;
 
+        // Новый _id (queryId) на каждый запрос/команду: в долгоживущем процессе
+        // (очереди, RoadRunner) иначе все задачи перезаписывали бы один документ.
+        $app->on(Application::EVENT_BEFORE_REQUEST, function (): void {
+            if ($this->logTarget instanceof LogTarget) {
+                $this->logTarget->beginRequestCycle();
+            }
+        });
+
         // delay attaching event handler to the view component after it is fully configured
         if (YII_ENV_DEV) {
             $app->on(Application::EVENT_BEFORE_REQUEST, function () use ($app) {
@@ -386,7 +394,7 @@ class DebugModule extends Module implements BootstrapInterface
         if (!$this->checkAccess()) {
             return;
         }
-        $queryId = $this->logTarget->queryId;
+        $queryId = $this->logTarget->queryId();
         $url = Url::toRoute([
             '/' . $this->getUniqueId() . '/default/view',
             'tag' => $queryId,
@@ -413,7 +421,7 @@ class DebugModule extends Module implements BootstrapInterface
     {
         $url = Url::toRoute([
             '/' . $this->getUniqueId() . '/default/toolbar',
-            'tag' => $this->logTarget->queryId,
+            'tag' => $this->logTarget->queryId(),
         ]);
 
         if (!empty($this->skipAjaxRequestUrl)) {

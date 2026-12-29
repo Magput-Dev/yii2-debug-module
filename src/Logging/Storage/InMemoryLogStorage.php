@@ -45,6 +45,14 @@ final class InMemoryLogStorage implements
         $document['_id'] = $queryId;
         $document['time'] = (int)$record->time;
 
+        // Как в MongoLogStorage: summary не дублирует поля верхнего уровня (url/requestUrl, method, ...).
+        if (is_array($document['summary'] ?? null)) {
+            $document['summary'] = array_diff_key(
+                $document['summary'],
+                array_flip(MongoLogStorage::RESERVED_INDEX_KEYS)
+            );
+        }
+
         $existing = $this->index[$queryId] ?? [];
         if (!empty($this->data[$queryId]['debugPartial'])) {
             $summary = is_array($document['summary'] ?? null) ? $document['summary'] : [];

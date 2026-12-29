@@ -27,10 +27,17 @@ class LogTarget extends Target
 
     /** @var DebugModule */
     public DebugModule $module;
-    /** @var string hex _id записи debug_index (query_id в debug_data) */
-    public string $queryId;
     /** @var \Closure|null */
     public $userIdCallback;
+
+    /**
+     * Идентификатор текущего запроса/команды — hex `_id` документа debug_index
+     * (query_id в debug_data). Генерируется лениво, см. queryId().
+     */
+    private ?string $queryId = null;
+
+    /** Идентификатор, под которым уже была записана хотя бы одна запись (см. export()). */
+    private ?string $exportedQueryId = null;
 
     /**
      * @param DebugModule $module
@@ -42,27 +49,48 @@ class LogTarget extends Target
         $this->module = $module;
         // Ключом записи становится _id документа debug_index (ObjectId).
         // tagPrefix больше не влияет на идентификатор; оставлен в DebugModule для совместимости конфигов.
-        $this->queryId = QueryId::generate();
     }
 
     /**
-     * @deprecated используйте $queryId
+     * Идентификатор записи debug-лога (hex _id / query_id).
+     *
+     * Один идентификатор на запрос/команду: в php-fpm это равно одному запросу,
+     * а в долгоживущих процессах (очереди, RoadRunner) следующий запрос/команда
+     * получает новый id — см. beginRequestCycle() и export(). Иначе при ключе `_id`
+     * все задачи процесса перезаписывали бы один и тот же документ.
+     */
+    public function queryId(): string
+    {
+        return $this->queryId ??= QueryId::generate();
+    }
+
+    /**
+     * Начать новый запрос/команду: следующий export() получит новый _id.
+     * Вызывается из DebugModule на Application::EVENT_BEFORE_REQUEST.
+     */
+    public function beginRequestCycle(): void
+    {
+        $this->queryId = null;
+    }
+
+    /**
+     * @deprecated используйте queryId()
      */
     public function __get($name)
     {
-        if ($name === 'tag') {
-            return $this->queryId;
+        if ($name === 'tag' || $name === 'queryId') {
+            return $this->queryId();
         }
 
         return parent::__get($name);
     }
 
     /**
-     * @deprecated используйте isset($target->queryId)
+     * @deprecated используйте queryId()
      */
     public function __isset($name)
     {
-        if ($name === 'tag') {
+        if ($name === 'tag' || $name === 'queryId') {
             return true;
         }
 
@@ -75,12 +103,21 @@ class LogTarget extends Target
      */
     public function export()
     {
+        // В долгоживущем процессе (очередь, RoadRunner) предыдущий экспорт уже использовал
+        // текущий id — значит начался новый запрос/команда, нужен новый _id.
+        $queryId = $this->queryId();
+        if ($this->exportedQueryId === $queryId) {
+            $this->queryId = null;
+            $queryId = $this->queryId();
+        }
+        $this->exportedQueryId = $queryId;
+
         $summary = $this->collectSummary();
         $dataStorage = $this->module->getDataStorage();
 
         if ($dataStorage instanceof MongoDataStorage && $this->isMemoryPressureHigh()) {
             $this->ensureSummaryPerformanceMetrics($summary);
-            $dataStorage->setIndexData($this->queryId, $summary);
+            $dataStorage->setIndexData($queryId, $summary);
             Yii::warning('Debug payload skipped due to memory pressure; index only saved.', __METHOD__);
             return;
         }
@@ -93,7 +130,7 @@ class LogTarget extends Target
                 $summary['debugPartial'] = 1;
                 $summary['debugPartialReason'] = 'memory-pressure';
                 $this->ensureSummaryPerformanceMetrics($summary);
-                $dataStorage->setIndexData($this->queryId, $summary);
+                $dataStorage->setIndexData($queryId, $summary);
                 Yii::warning('Debug payload partially skipped due to memory pressure; index only saved.', __METHOD__);
                 return;
             }
@@ -108,7 +145,7 @@ class LogTarget extends Target
                     $summary['debugPartial'] = 1;
                     $summary['debugPartialReason'] = 'memory-pressure-before-encode';
                     $this->ensureSummaryPerformanceMetrics($summary);
-                    $dataStorage->setIndexData($this->queryId, $summary);
+                    $dataStorage->setIndexData($queryId, $summary);
                     Yii::warning('Debug payload skipped before encode due to memory pressure; index only saved.', __METHOD__);
                     return;
                 }
@@ -116,7 +153,7 @@ class LogTarget extends Target
                     $summary['debugPartial'] = 1;
                     $summary['debugPartialReason'] = 'low-memory-headroom-before-encode';
                     $this->ensureSummaryPerformanceMetrics($summary);
-                    $dataStorage->setIndexData($this->queryId, $summary);
+                    $dataStorage->setIndexData($queryId, $summary);
                     Yii::warning('Debug payload skipped because there is not enough free memory for encode; index only saved.', __METHOD__);
                     return;
                 }
@@ -133,7 +170,7 @@ class LogTarget extends Target
         $data['summary'] = $summary;
         $data['exceptions'] = $exceptions;
 
-        $this->module->getDataStorage()->setData($this->queryId, $data);
+        $this->module->getDataStorage()->setData($queryId, $data);
     }
 
     private function isMemoryPressureHigh(): bool
@@ -314,9 +351,9 @@ class LogTarget extends Target
 
         if ($request instanceof yii\web\Request) {
             $incoming = trim((string)$request->headers->get('X-Request-Id', ''));
-            $summary['requestId'] = $incoming !== '' ? $incoming : $this->queryId;
+            $summary['requestId'] = $incoming !== '' ? $incoming : $this->queryId();
         } else {
-            $summary['requestId'] = $this->queryId;
+            $summary['requestId'] = $this->queryId();
         }
 
         $summary['url'] = is_string($summary['url']) ? SecretRedactor::redact($summary['url']) : $summary['url'];

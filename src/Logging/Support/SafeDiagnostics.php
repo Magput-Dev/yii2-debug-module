@@ -13,6 +13,9 @@ use Throwable;
  */
 final class SafeDiagnostics
 {
+    /** Предел запоминаемых сообщений: ключи — хеши, чтобы память не росла в долгоживущих процессах. */
+    private const MAX_REPORTED = 256;
+
     /** @var array<string, true> */
     private static array $reported = [];
 
@@ -25,10 +28,15 @@ final class SafeDiagnostics
             }
             $text = SecretRedactor::redact($text);
 
-            if (isset(self::$reported[$text])) {
+            $key = md5($text);
+            if (isset(self::$reported[$key])) {
                 return;
             }
-            self::$reported[$text] = true;
+            if (count(self::$reported) >= self::MAX_REPORTED) {
+                // История переполнена — сбрасываем её, чтобы не расти бесконечно.
+                self::$reported = [];
+            }
+            self::$reported[$key] = true;
 
             $line = $text . PHP_EOL;
             if (@file_put_contents('php://stderr', $line, FILE_APPEND) === false) {

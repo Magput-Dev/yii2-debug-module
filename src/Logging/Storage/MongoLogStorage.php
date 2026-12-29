@@ -33,13 +33,14 @@ final class MongoLogStorage implements
     ApplicationLogWriterInterface,
     ApplicationLogReaderInterface
 {
-    private const RESERVED_INDEX_KEYS = [
+    public const RESERVED_INDEX_KEYS = [
         'processingTime',
         'ip',
         'peakMemory',
         'method',
         'statusCode',
         'tag',
+        'url',
         'query_id',
         'queryId',
         'time',
@@ -150,11 +151,22 @@ final class MongoLogStorage implements
                 $logData = SecretRedactor::redactValue($logData);
             }
 
-            // Не перезаписываем applicationLogs, накопленные MonologHandler'ом.
-            if (!array_key_exists('applicationLogs', $logData)) {
-                $existingLogs = $this->fetchApplicationLogs($queryId);
-                if ($existingLogs !== []) {
-                    $logData['applicationLogs'] = $existingLogs;
+            // Не перезаписываем данные, уже накопленные в debug_data: applicationLogs
+            // (MonologHandler/writeBatch) и http (RequestLogMiddleware/appendHttpPayload).
+            $needLogs = !array_key_exists('applicationLogs', $logData);
+            $needHttp = !array_key_exists('http', $logData);
+            if ($needLogs || $needHttp) {
+                $existing = $this->fetchStoredLogData($queryId);
+                if ($needLogs) {
+                    $logs = is_array($existing['applicationLogs'] ?? null)
+                        ? array_values(array_filter($existing['applicationLogs'], 'is_array'))
+                        : [];
+                    if ($logs !== []) {
+                        $logData['applicationLogs'] = $logs;
+                    }
+                }
+                if ($needHttp && is_array($existing['http'] ?? null)) {
+                    $logData['http'] = $existing['http'];
                 }
             }
 
@@ -308,6 +320,7 @@ final class MongoLogStorage implements
                 $condition = [];
             }
 
+            $limit = max(1, min(500, $limit));
             $cursorDb = $this->indexCollection->find(
                 $condition,
                 [
@@ -329,15 +342,22 @@ final class MongoLogStorage implements
                 ],
                 [
                     'sort' => ['_id' => -1],
-                    'limit' => max(1, min(500, $limit)),
+                    // Берём на один больше: по нему видно, есть ли следующая страница.
+                    'limit' => $limit + 1,
                 ],
             );
 
-            $items = [];
-            $last = null;
+            $rows = [];
             foreach ($cursorDb as $doc) {
-                $items[] = $doc;
-                $lastId = isset($doc['_id']) ? (string)$doc['_id'] : '';
+                $rows[] = $doc;
+            }
+            $hasMore = count($rows) > $limit;
+            $items = $hasMore ? array_slice($rows, 0, $limit) : $rows;
+
+            $last = null;
+            if ($hasMore && $items !== []) {
+                $lastItem = $items[count($items) - 1];
+                $lastId = isset($lastItem['_id']) ? (string)$lastItem['_id'] : '';
                 if ($lastId !== '') {
                     $last = ['id' => $lastId];
                 }
@@ -345,7 +365,7 @@ final class MongoLogStorage implements
 
             return [
                 'items' => $items,
-                'nextCursor' => $last ?: null,
+                'nextCursor' => $last,
             ];
         } catch (Throwable $e) {
             $this->diagnose('Mongo debug_index read failed', $e);
@@ -497,6 +517,15 @@ final class MongoLogStorage implements
             }
             unset($document['_id'], $document['tag']);
 
+            // summary не дублирует поля верхнего уровня (url/requestUrl, method, statusCode, ...):
+            // это касается и данных от RequestLogMiddleware (RequestLog::toIndexDocument()).
+            if (is_array($document['summary'] ?? null)) {
+                $document['summary'] = array_diff_key(
+                    $document['summary'],
+                    array_flip(self::RESERVED_INDEX_KEYS)
+                );
+            }
+
             $this->upsertUpdate($this->indexCollection, $this->indexFilter($queryId), ['$set' => $document]);
         } catch (Throwable $e) {
             $this->diagnose('Mongo debug_index write failed', $e);
@@ -579,17 +608,14 @@ final class MongoLogStorage implements
     }
 
     /**
-     * @return list<array<string, mixed>>
+     * @return array<string, mixed>
      */
-    private function fetchApplicationLogs(string $queryId): array
+    private function fetchStoredLogData(string $queryId): array
     {
         $doc = $this->findDataDocument($queryId);
-        $logs = $doc['logData']['applicationLogs'] ?? null;
-        if (!is_array($logs)) {
-            return [];
-        }
+        $logData = $doc['logData'] ?? null;
 
-        return array_values(array_filter($logs, 'is_array'));
+        return is_array($logData) ? $logData : [];
     }
 
     /**

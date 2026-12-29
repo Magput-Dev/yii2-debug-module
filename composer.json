@@ -4,6 +4,7 @@
     "type": "yii2-extension",
     "keywords": ["yii2", "debug", "mongodb"],
     "license": "proprietary",
+    "version": "2.2.0",
     "require": {
         "php": ">=8.1",
         "ext-mbstring": "*",

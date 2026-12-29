@@ -131,9 +131,9 @@ final class MonologHandler extends AbstractProcessingHandler
         try {
             $this->writer->writeBatch($batch);
         } catch (Throwable $e) {
-            $this->diagnose($e);
+            // Одна диагностика на сбой: и факт ошибки, и сколько записей потеряно.
             SafeDiagnostics::write(
-                'Monolog debug handler lost ' . count($batch) . ' records on flush',
+                'Monolog debug handler failed, ' . count($batch) . ' records lost on flush',
                 $e
             );
         }

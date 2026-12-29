@@ -53,8 +53,14 @@ composer require magput-dev/yii2-debug-module:^2.2
             'mongoTimeouts' => [
                 'serverSelectionTimeoutMS' => 300,
                 'connectTimeoutMS' => 300,
-                // socketTimeoutMS должен позволять прочитать документ до maxDocumentBytes
+                // Запись и слияние applicationLogs: документ до maxDocumentBytes
                 'socketTimeoutMS' => 3000,
+            ],
+            // Отдельное соединение для чтения UI (страница списка, деталка, API)
+            'mongoReadTimeouts' => [
+                'serverSelectionTimeoutMS' => 300,
+                'connectTimeoutMS' => 300,
+                'socketTimeoutMS' => 15000,
             ],
             'redaction' => [
                 'enabled' => true,
@@ -73,7 +79,10 @@ composer require magput-dev/yii2-debug-module:^2.2
 
 File/Cache/Redis storage сохраняются. Список читается только из `debug_index`, детали — `getData($queryId)` из `debug_data`.
 
-Таймауты применяются к отдельному выделенному соединению внутри `MongoDataStorage`: опции общего компонента `mongodbForLogs` (которым пользуются остальные потребители) не мутируются. Короткие `serverSelectionTimeoutMS`/`connectTimeoutMS` защищают от зависания при недоступной Mongo, а `socketTimeoutMS` должен быть больше времени чтения крупного документа debug_data.
+Таймауты применяются к отдельным выделенным соединениям внутри `MongoDataStorage` (запись и чтение UI разделены): опции общего компонента `mongodbForLogs` (которым пользуются остальные потребители) не мутируются, а таймауты debug-соединений их переопределяют. Короткие `serverSelectionTimeoutMS`/`connectTimeoutMS` защищают от зависания при недоступной Mongo:
+
+- запись (`mongoTimeouts`, `socketTimeoutMS` 3000): `setData`/`setIndexData`/`appendHttpPayload`/`deleteRequest` и слияние applicationLogs (читает документ до `maxDocumentBytes`);
+- чтение UI (`mongoReadTimeouts`, `socketTimeoutMS` 15000): `getData`, `getRequest`, `findIndexPage`, `findApplicationLogs`, `getLatestId` — большой документ debug_data читается по медленному каналу и не должен падать по таймауту записи. Соединение ленивое: подключается только при первом чтении из Debugger.
 
 ### Усечение и `debugPartial`
 
@@ -118,10 +127,11 @@ $app->add(new RequestLogMiddleware($storage, $storage, enabled: true, monologHan
 Особенности не-Yii записи:
 
 - `queryId` (hex ObjectId) генерируется в `RequestLogMiddleware` и кладётся в `LogContext`; вне HTTP-запроса (консоль/queue) `MonologHandler` использует один queryId на процесс, а не новый на каждую запись.
+- В Yii2 `LogTarget::queryId()` генерируется лениво на запрос/команду: `DebugModule` вызывает `beginRequestCycle()` на `Application::EVENT_BEFORE_REQUEST`, а `export()` выдаёт новый id, если предыдущий уже использовался для записи. В долгоживущем процессе (очередь, RoadRunner) все задачи больше не перезаписывают один документ.
 - `MonologHandler` пишет батчи атомарно через `$push` в `logData.applicationLogs` (один update на батч), но перед записью размер считается по уже накопленному документу. Если вместе с новыми записями он превышает `maxDocumentBytes`, документ усекается и выставляется `debugPartial`; ошибка Mongo «document too large» (10334) обрабатывается так же и не роняет запрос. При переполнении буфера и потере записей при сбросе пишется диагностика в `php://stderr` (с fallback `error_log()`); буфер сбрасывается и на shutdown процесса.
 - `RequestLogMiddleware` читает тело запроса/ответа не больше `maxStringBytes + 1` байт, не сдвигая seekable-потоки; не-seekable тело ответа не читается (`bodySkipped: not-seekable`). Тело ответа пишется по умолчанию только для ошибок (`status >= 400` или исключение); для 2xx — при `includeResponseBody: true`.
 - Заголовки пишутся по whitelist (`content-type`, `content-length`, `accept`, `user-agent`, `x-request-id`, `x-real-ip`). `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` не пишутся никогда — только их имена в `redactedHeaders`.
-- HTTP-данные (заголовки, тела request/response) хранятся в `debug_data.logData.http`; в `debug_index.summary` остаются `url`, `getParams` (после redaction), `error` и превью `postData` (≤ 300 байт).
+- HTTP-данные (заголовки, тела request/response) хранятся в `debug_data.logData.http`; полная запись payload (`setData`/`writeDataDocument`) не затирает ни `applicationLogs`, ни `http`, если они уже записаны. В `debug_index.summary` остаются `getParams` (после redaction), `error` и превью `postData` (≤ 300 байт); URL хранится один раз — в поле `requestUrl` (дубль `summary.url` больше не пишется).
 - Application logs видны в деталке Debugger (`view-mongo.php`) и через JSON API `debug/default/application-logs?tag=<queryId>` (фильтры `level`, `channel`, `requestId`, `traceId`, `timeFrom`, `timeTo`, пагинация `limit`/`cursorOffset`); доступ — через `checkAccessCallback` модуля, как для остальных action'ов.
 
 Порядок middleware при совместном использовании с `logotel`:
@@ -133,7 +143,7 @@ $app->add(new RequestLogMiddleware($storage, $storage, enabled: true, monologHan
 
 ## Redaction
 
-Правила совпадают с `Magput\Logotel\Logging\SecretRedactor` (`exception.type` / `exception.message` / `exception.stacktrace`, `extraKeys` через `SecretRedactor::setExtraKeys()`).
+Правила совпадают с `Magput\Logotel\Logging\SecretRedactor` (`exception.type` / `exception.message` / `exception.stacktrace`, маскирование ENV-значений > 4 символов по границам слов). Дополнительные чувствительные ключи задаются только здесь — через `redaction.extraKeys` в конфиге хранилища (внутри — `SecretRedactor::setExtraKeys()`); в `logotel` такого списка нет.
 
 Значения переменных окружения с чувствительными именами (`password`, `secret`, `token`, `cookie`, `api_key` и т.п.) маскируются в тексте только если длина значения > 4 символов и по границам слова. Короткие значения (`SMS_CODE=1`, `API_KEY=dev`, `APP_SECRET=prod`, `HTTP_COOKIE=s=1`) не заменяются — раньше они портили обычный текст логов.
 

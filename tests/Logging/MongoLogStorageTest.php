@@ -103,6 +103,55 @@ final class MongoLogStorageTest extends TestCase
         self::assertArrayHasKey('applicationLogs', $storage->getData($id));
     }
 
+    public function testHttpPayloadSurvivesFullPayloadWrite(): void
+    {
+        $data = new FakeMongoCollection();
+        $index = new FakeMongoCollection();
+        $storage = new MongoLogStorage($data, $index);
+        $id = self::id(4);
+
+        // middleware пишет http-секцию до того, как LogTarget запишет панели
+        $storage->appendHttpPayload($id, [
+            'request' => ['method' => 'GET', 'body' => 'q=1'],
+            'response' => ['status' => 200, 'body' => 'ok'],
+        ]);
+        $storage->writeBatch([
+            new ApplicationLog(timestamp: 1.0, level: 'info', message: 'msg', queryId: $id),
+        ]);
+        $storage->writeDataDocument($id, ['summary' => ['url' => '/items'], 'panels' => ['{"a":1}']], 100);
+
+        $logData = $storage->getData($id);
+        self::assertSame('GET', $logData['http']['request']['method'] ?? null);
+        self::assertSame('ok', $logData['http']['response']['body'] ?? null);
+        self::assertCount(1, $logData['applicationLogs'] ?? []);
+        self::assertSame(['{"a":1}'], $logData['panels'] ?? []);
+        self::assertCount(1, $data->documents);
+    }
+
+    public function testIndexSummaryHasNoUrlDuplicate(): void
+    {
+        $data = new FakeMongoCollection();
+        $index = new FakeMongoCollection();
+        $storage = new MongoLogStorage($data, $index);
+        $id = self::id(5);
+
+        $storage->writeIndexFromSummary($id, [
+            'time' => 100,
+            'url' => '/items?page=2',
+            'method' => 'GET',
+            'requestId' => 'rid-5',
+        ]);
+
+        $doc = $index->documents[0];
+        self::assertSame('/items?page=2', $doc['requestUrl']);
+        self::assertArrayNotHasKey('url', $doc['summary']);
+        self::assertSame('rid-5', $doc['requestId']);
+
+        $request = $storage->getRequest($id);
+        self::assertNotNull($request);
+        self::assertSame('/items?page=2', $request->requestUrl);
+    }
+
     public function testStorageFailuresAreIsolated(): void
     {
         $data = new FakeMongoCollection();
@@ -204,6 +253,9 @@ final class MongoLogStorageTest extends TestCase
         $byMethod = $storage->findIndexPage(['method' => 'post']);
         self::assertCount(1, $byMethod['items']);
         self::assertSame('POST', $byMethod['items'][0]['method']);
+        // Последняя страница — курсора нет (как в InMemoryLogStorage).
+        self::assertNull($byMethod['nextCursor']);
+        self::assertNull($next['nextCursor']);
 
         $byStatus = $storage->findIndexPage(['statusCode' => '500']);
         self::assertCount(1, $byStatus['items']);

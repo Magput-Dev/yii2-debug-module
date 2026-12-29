@@ -13,7 +13,7 @@ use Magput\Debug\Logging\Model\RequestLog;
 use Magput\Debug\Logging\Storage\MongoLogStorage;
 use Magput\Debug\Logging\Storage\PayloadTruncator;
 use Magput\Debug\Logging\Storage\YiiMongoCollectionAdapter;
-use Exception;
+use Magput\Debug\Logging\Support\SafeDiagnostics;
 use Throwable;
 use yii\base\Component;
 use yii\di\Instance;
@@ -46,8 +46,8 @@ class MongoDataStorage extends Component implements
     public int $maxStringBytes = PayloadTruncator::DEFAULT_MAX_STRING_BYTES;
 
     /**
-     * Таймауты выделенного соединения debug-хранилища (не мутируют общий mongoComponent).
-     * socketTimeoutMS должен позволять прочитать документ debug_data до maxDocumentBytes.
+     * Таймауты выделенного соединения debug-хранилища для записи (не мутируют общий mongoComponent).
+     * Переопределяют одноимённые опции из mongoComponent только для debug-соединения.
      *
      * @var array{serverSelectionTimeoutMS?: int, connectTimeoutMS?: int, socketTimeoutMS?: int, maxPoolSize?: int, w?: mixed}
      */
@@ -55,6 +55,19 @@ class MongoDataStorage extends Component implements
         'serverSelectionTimeoutMS' => 300,
         'connectTimeoutMS' => 300,
         'socketTimeoutMS' => 3000,
+    ];
+
+    /**
+     * Таймауты отдельного соединения для чтения UI (страница списка, деталка, API).
+     * socketTimeoutMS должен покрывать передачу документа debug_data до maxDocumentBytes,
+     * иначе чтение большого документа из Debugger падало бы по таймауту записи.
+     *
+     * @var array{serverSelectionTimeoutMS?: int, connectTimeoutMS?: int, socketTimeoutMS?: int, maxPoolSize?: int, w?: mixed}
+     */
+    public array $mongoReadTimeouts = [
+        'serverSelectionTimeoutMS' => 300,
+        'connectTimeoutMS' => 300,
+        'socketTimeoutMS' => 15000,
     ];
 
     /** @var array{enabled?: bool, extraKeys?: list<string>} */
@@ -77,13 +90,16 @@ class MongoDataStorage extends Component implements
 
     private ?MongoLogStorage $logStorage = null;
 
+    /** Хранилище на соединении с таймаутами чтения UI; null — если не создано. */
+    private ?MongoLogStorage $readStorage = null;
+
     public function init(): void
     {
         parent::init();
 
         try {
             $source = Instance::ensure($this->mongoComponent, MongoConnection::class);
-            $this->mongo = $this->createDedicatedConnection($source);
+            $this->mongo = $this->createDedicatedConnection($source, $this->mongoTimeouts);
             $this->dataCollection = $this->mongo->getCollection($this->dataCollectionName);
             $this->indexCollection = $this->mongo->getCollection($this->indexCollectionName);
             $extraKeys = $this->redaction['extraKeys'] ?? [];
@@ -94,11 +110,37 @@ class MongoDataStorage extends Component implements
                 new PayloadTruncator($this->maxDocumentBytes, $this->maxStringBytes),
                 (bool)($this->redaction['enabled'] ?? true),
             );
-        } catch (Exception) {
-            return;
-        } catch (Throwable) {
-            return;
+            $this->readStorage = $this->createReadStorage($source);
+        } catch (Throwable $e) {
+            SafeDiagnostics::write('Mongo debug storage is not initialized', $e);
         }
+    }
+
+    /**
+     * Отдельное соединение с таймаутами чтения UI: большой документ debug_data
+     * не должен читаться с таймаутом записи. Соединение ленивое — MongoDB-клиент
+     * подключается только при первом запросе.
+     */
+    private function createReadStorage(MongoConnection $source): ?MongoLogStorage
+    {
+        if ($this->mongoReadTimeouts === $this->mongoTimeouts) {
+            return null;
+        }
+
+        $connection = $this->createDedicatedConnection($source, $this->mongoReadTimeouts);
+
+        return new MongoLogStorage(
+            new YiiMongoCollectionAdapter($connection->getCollection($this->dataCollectionName)),
+            new YiiMongoCollectionAdapter($connection->getCollection($this->indexCollectionName)),
+            new PayloadTruncator($this->maxDocumentBytes, $this->maxStringBytes),
+            (bool)($this->redaction['enabled'] ?? true),
+        );
+    }
+
+    /** Хранилище для чтения: отдельное соединение с таймаутами UI, если создано. */
+    private function reader(): ?MongoLogStorage
+    {
+        return $this->readStorage ?? $this->logStorage;
     }
 
     /**
@@ -114,11 +156,11 @@ class MongoDataStorage extends Component implements
      */
     public function getData($queryId): array
     {
-        if ($this->logStorage === null || empty($queryId)) {
+        if ($this->reader() === null || empty($queryId)) {
             return [];
         }
 
-        return $this->logStorage->getData((string)$queryId);
+        return $this->reader()->getData((string)$queryId);
     }
 
     /**
@@ -167,21 +209,21 @@ class MongoDataStorage extends Component implements
 
     public function findIndexPage(array $filters, int $limit = 50, ?array $cursor = null): array
     {
-        if ($this->logStorage === null) {
+        if ($this->reader() === null) {
             return ['items' => [], 'nextCursor' => null];
         }
 
-        return $this->logStorage->findIndexPage($filters, $limit, $cursor);
+        return $this->reader()->findIndexPage($filters, $limit, $cursor);
     }
 
     public function getLatestId(): ?string
     {
-        return $this->logStorage?->getLatestId();
+        return $this->reader()?->getLatestId();
     }
 
     public function getRequest(string $queryId): ?RequestLog
     {
-        return $this->logStorage?->getRequest($queryId);
+        return $this->reader()?->getRequest($queryId);
     }
 
     public function appendHttpPayload(string $queryId, array $http): void
@@ -200,27 +242,28 @@ class MongoDataStorage extends Component implements
         int $limit = 100,
         ?array $cursor = null,
     ): array {
-        if ($this->logStorage === null) {
+        if ($this->reader() === null) {
             return ['items' => [], 'nextCursor' => null];
         }
 
-        return $this->logStorage->findApplicationLogs($queryId, $filters, $limit, $cursor);
+        return $this->reader()->findApplicationLogs($queryId, $filters, $limit, $cursor);
     }
 
     /**
      * Создаёт отдельное соединение для debug-логов, чтобы не менять опции
      * общего компонента mongoComponent (которым пользуются другие потребители).
+     *
+     * @param array<string, mixed> $timeouts
      */
-    private function createDedicatedConnection(MongoConnection $source): MongoConnection
+    private function createDedicatedConnection(MongoConnection $source, array $timeouts): MongoConnection
     {
         $options = is_array($source->options) ? $source->options : [];
-        foreach ($this->mongoTimeouts as $key => $value) {
+        foreach ($timeouts as $key => $value) {
             if ($value === null || $value === '') {
                 continue;
             }
-            if (!array_key_exists($key, $options)) {
-                $options[$key] = $value;
-            }
+            // Таймауты debug-соединения важнее общих опций mongoComponent.
+            $options[$key] = $value;
         }
 
         $config = [
